@@ -1,0 +1,669 @@
+;;; consult-migemo.el --- Migemo integration for Consult -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2025 The consult-migemo authors
+
+;; Author: The consult-migemo authors
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "28.1") (consult "1.8") (migemo "1.9"))
+;; Keywords: matching, convenience, i18n
+;; URL: https://example.invalid/consult-migemo
+
+;; This file is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This file is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Connect migemo (cmigemo) to Consult.
+;;
+;; Consult has two kinds of input handling, and this package provides
+;; one adapter for each of them:
+;;
+;;   - Synchronous commands (`consult-line', `consult-outline',
+;;     `consult-imenu', ...) filter an in-Emacs candidate list through
+;;     `completion-styles'.  A style dispatcher for `orderless'
+;;     (`consult-migemo-dispatcher') expands components into Emacs
+;;     regular expressions.
+;;
+;;   - Asynchronous commands (`consult-ripgrep', `consult-grep',
+;;     `consult-fd', ...) pass the input to an external process.
+;;     A replacement for `consult--regexp-compiler'
+;;     (`consult-migemo-regexp-compiler') expands and converts the input
+;;     to the regexp syntax the process understands.
+;;
+;; Enabling `consult-migemo-mode' installs both adapters globally.
+;;
+;; ASCII (romanized) components are expanded as well, because that is
+;; what migemo is for: "ichi" reaches "市" and "位置", just like isearch
+;; with `migemo-mode'.  Set `consult-migemo-expand-ascii' to nil to
+;; search ASCII literally; `consult-migemo-ascii-min-length' keeps
+;; one-character searches out, since those expand to an enormous
+;; character class.
+;;
+;; Usage:
+;;
+;;   (require 'consult-migemo)
+;;   (consult-migemo-mode 1)
+;;
+;; Optionally give the Consult minibuffers an in-minibuffer toggle.
+;; `consult--setup-keymap' composes the command `:keymap' with the
+;; minibuffer maps, and the global map is already active there, so a
+;; plain sparse keymap is all that is needed.
+;;
+;;   (with-eval-after-load 'consult
+;;     (consult-customize consult-line consult-ripgrep
+;;                        :keymap consult-migemo-keymap))
+;;
+;; The prompt can show the state.  `consult-customize' stores :prompt as
+;; a form and re-evaluates it for every invocation, so pass a call:
+;;
+;;   (consult-customize consult-line
+;;                      :prompt (consult-migemo-prompt "Search: "))
+;;
+;; which renders "Search [Migemo is on]: " or
+;; "Search [M-m for migemo]: " (with the actual binding).
+;;
+;; Commands that only splice `consult-migemo-keymap' get the indicator
+;; appended after their prompt automatically, e.g.
+;; "Ripgrep (Project foo): [Migemo is on]", so commands whose prompt
+;; Consult builds itself (`consult-ripgrep', `consult-fd') keep their
+;; directory context.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'consult)
+(require 'seq)
+(require 'subr-x)
+
+(declare-function migemo-get-pattern "migemo" (word))
+(declare-function migemo-kill "migemo" ())
+(defun consult-migemo--consult-version ()
+  "Return the version string of the loaded Consult, or \"unknown\".
+
+The header is parsed directly: the byte-compiled file carries no
+library headers, and `lm-version' depends on user settings that are
+not guaranteed to be sane at diagnostic time."
+  (let ((lib (locate-library "consult")))
+    (if (not lib)
+        "unknown"
+      (let ((src (concat (file-name-sans-extension lib) ".el")))
+        (or (with-temp-buffer
+              (when (file-readable-p src)
+                (insert-file-contents src)
+                (goto-char (point-min))
+                (when (re-search-forward "^;; Version:[ \t]*\\([^ \t\n]+\\)" nil t)
+                  (match-string 1))))
+            "unknown")))))
+(defvar migemo-command)
+(defvar migemo-dictionary)
+(defvar migemo-process)
+
+(defgroup consult-migemo nil
+  "Migemo integration for Consult."
+  :group 'consult
+  :prefix "consult-migemo-")
+
+;;;; Customization
+
+(defcustom consult-migemo-expand t
+  "Whether `consult-migemo' expands input with migemo.
+
+This is a global (sticky) switch.  `consult-migemo-toggle' flips it
+for the rest of the session, it does not merely override the
+current minibuffer."
+  :type 'boolean)
+
+(defcustom consult-migemo-expand-ascii t
+  "Whether to expand ASCII components with migemo.
+
+Migemo's point is romanized input, so \"ichi\" should reach \"市\" and
+\"位置\".  This matches what isearch does with `migemo-mode', which
+has no such distinction.
+
+Set this to nil to search ASCII input literally; the pattern for a
+short romanized word is a large alternation, which is pointless in
+text that contains no Japanese.  The length gate
+`consult-migemo-ascii-min-length' keeps one-character searches out."
+  :type 'boolean)
+
+(defcustom consult-migemo-min-length 1
+  "Minimum length of a non-ASCII component before it is expanded.
+
+See `consult-migemo-ascii-min-length' for ASCII components."
+  :type 'natnum)
+
+(defcustom consult-migemo-ascii-min-length 2
+  "Minimum length of an ASCII component before it is expanded.
+
+One-character romaji expands to an enormous character class (\"a\"
+alone covers hundreds of kanji), which floods the candidate list and
+makes the command line unwieldy.  Two characters are enough for
+useful words and keep single-key narrowing usable."
+  :type 'natnum)
+
+(defcustom consult-migemo-exclude-commands nil
+  "Commands for which migemo expansion is disabled.
+
+This is checked inside `consult-migemo-regexp-compiler' via
+`this-command', which is only meaningful for asynchronous commands
+\(the compiler runs in a timer context).  Synchronous commands are
+controlled by `consult-migemo-expand' alone."
+  :type '(repeat symbol))
+
+(defcustom consult-migemo-dictionary-candidates
+  '("/opt/homebrew/share/migemo/utf-8/migemo-dict"
+    "/usr/local/share/migemo/utf-8/migemo-dict"
+    "/usr/share/migemo/utf-8/migemo-dict"
+    "/usr/local/share/cmigemo/utf-8/migemo-dict"
+    "/usr/share/cmigemo/utf-8/migemo-dict")
+  "Dictionary paths tried when `migemo-dictionary' does not exist.
+
+Cmigemo starts even without a dictionary and silently returns
+useless patterns, so an existing dictionary is part of the
+availability check."
+  :type '(repeat file))
+
+;;;; Internal state
+
+(defvar consult-migemo--cache (make-hash-table :test #'equal)
+  "Cache mapping input components to migemo regexps.")
+
+(defvar consult-migemo--saved-regexp-compiler nil
+  "Previous value of `consult--regexp-compiler' saved by the mode.")
+
+(defvar consult-migemo--availability-checked nil
+  "Non-nil if the migemo availability has been checked.")
+
+(defvar consult-migemo--available nil
+  "Cached result of the migemo availability check.")
+
+(defvar consult-migemo--warned nil
+  "Non-nil if the unavailability warning has been shown.")
+
+(defconst consult-migemo--non-ascii-re "[^\x00-\x7f]"
+  "Regexp matching a non-ASCII character.")
+
+;;;; Availability and primitives
+
+(defun consult-migemo--resolve-dictionary ()
+  "Return an existing migemo dictionary path, or nil.
+
+Prefer the configured `migemo-dictionary'.  If it does not exist but
+one of `consult-migemo-dictionary-candidates' does, update
+`migemo-dictionary' to that candidate and return it.
+
+A running cmigemo process keeps the dictionary it was started with,
+so switching the dictionary kills the process and drops the cached
+patterns; the next `migemo-get-pattern' call restarts it.  Without
+this the process would keep answering from a nonexistent dictionary
+and silently return garbage."
+  (let* ((configured (and (boundp 'migemo-dictionary) migemo-dictionary))
+         (found (if (and (stringp configured) (file-exists-p configured))
+                    configured
+                  (seq-find #'file-exists-p
+                            consult-migemo-dictionary-candidates))))
+    (when (and found (not (equal found configured)))
+      (setq migemo-dictionary found)
+      (when (and (boundp 'migemo-process)
+                 migemo-process
+                 (eq (process-status migemo-process) 'run))
+        (migemo-kill))
+      (clrhash consult-migemo--cache))
+    found))
+
+(defun consult-migemo--available-p ()
+  "Return non-nil if migemo can be used.
+
+The result is cached.  Availability requires the `migemo' library,
+the migemo executable and an existing dictionary.  A warning is
+displayed once when migemo is unavailable."
+  (unless consult-migemo--availability-checked
+    (setq consult-migemo--availability-checked t)
+    (setq consult-migemo--available
+          (and (require 'migemo nil t)
+               (stringp migemo-command)
+               (executable-find migemo-command)
+               (consult-migemo--resolve-dictionary)))
+    (unless consult-migemo--available
+      (unless consult-migemo--warned
+        (setq consult-migemo--warned t)
+        (display-warning
+         'consult-migemo
+         (concat "Migemo is not available (missing migemo library, `"
+                 (if (boundp 'migemo-command) migemo-command "cmigemo")
+                 "' executable or dictionary); "
+                 "input will be searched literally.")
+         :warning))))
+  consult-migemo--available)
+
+(defun consult-migemo--pattern (str)
+  "Return the migemo regexp for STR, or nil.
+The returned value is an Emacs regexp.  Nil means that STR should be
+used literally (unavailable migemo, empty or invalid pattern)."
+  (when (and (stringp str)
+             (> (length str) 0)
+             (consult-migemo--available-p))
+    (condition-case nil
+        (let ((re (migemo-get-pattern str)))
+          (when (and (stringp re)
+                     (not (string-empty-p re))
+                     ;; Signals `invalid-regexp' for broken patterns.
+                     (progn (string-match-p re "") t))
+            re))
+      (error nil))))
+
+(defun consult-migemo--expandable-p (x)
+  "Return non-nil if component X should be expanded with migemo.
+
+Non-ASCII components use `consult-migemo-min-length'; ASCII
+components additionally require `consult-migemo-expand-ascii' and
+`consult-migemo-ascii-min-length'."
+  (if (string-match-p consult-migemo--non-ascii-re x)
+      (>= (length x) consult-migemo-min-length)
+    (and consult-migemo-expand-ascii
+         (>= (length x) consult-migemo-ascii-min-length))))
+
+(defun consult-migemo--expand-component (x)
+  "Expand component X with migemo, or return X unchanged.
+
+Expansion is decided by `consult-migemo--expandable-p'.  Results
+(including failures, which fall back to the literal) are cached, so
+the cmigemo process is asked at most once per distinct component.
+The gate is checked before the cache, so disabling
+`consult-migemo-expand-ascii' takes effect immediately."
+  (if (not (consult-migemo--expandable-p x))
+      x
+    (or (gethash x consult-migemo--cache)
+        (puthash x (or (consult-migemo--pattern x) x)
+                 consult-migemo--cache))))
+
+;;;; orderless adapter (synchronous commands)
+
+(defun consult-migemo-dispatcher (component _index _total)
+  "Orderless style dispatcher expanding COMPONENT with migemo.
+
+Return nil, declining the component, unless `consult-migemo-expand'
+is non-nil and `consult-migemo--expandable-p' accepts COMPONENT.
+The expansion result is used as an `orderless-regexp' style so that
+the Emacs regexp returned by migemo is matched directly."
+  (when consult-migemo-expand
+    (let ((re (consult-migemo--expand-component component)))
+      (unless (equal re component)
+        (cons 'orderless-regexp re)))))
+
+;;;; compiler adapter (asynchronous commands)
+
+(defun consult-migemo--has-compiler-seam ()
+  "Return non-nil if the required Consult internals are available."
+  (and (boundp 'consult--regexp-compiler)
+       (fboundp 'consult--convert-regexp)
+       (fboundp 'consult--split-escaped)
+       (fboundp 'consult--valid-regexp-p)
+       (fboundp 'consult--highlight-regexps)))
+
+(defun consult-migemo--convert-regexp (re type)
+  "Convert Emacs regexp RE to regexp syntax TYPE, fixing migemo output.
+
+Cmigemo's `--emacs' output uses the Emacs syntax class `\\s-' for
+whitespace (e.g. \"漢\\s-*字\").  That is valid Emacs regexp syntax but
+meaningless for PCRE and POSIX ERE, where it reads \"whitespace
+followed by optional hyphens\".  For those syntaxes normalize it to
+`\\s'.  For `emacs' (and `basic') the regexp is left untouched."
+  (let ((converted (consult--convert-regexp re type)))
+    (if (memq type '(pcre extended))
+        (replace-regexp-in-string "\\\\s-" "\\s" converted 'fixedcase 'literal)
+      converted)))
+
+(defun consult-migemo-regexp-compiler (input type ignore-case)
+  "Compile INPUT to a list of regexps and a highlighter.
+
+Drop-in replacement for `consult--default-regexp-compiler'.  Each
+component of INPUT is expanded with migemo when
+`consult-migemo--expandable-p' accepts it, then converted to the
+desired regexp syntax TYPE.  The highlighter is
+built from the expanded Emacs regexps, so input like \"かんじ\"
+highlights matches like \"漢字\".  IGNORE-CASE makes the highlighter
+case insensitive.
+
+The global `consult-migemo-expand' is read here because the compiler
+runs from a timer, not from the minibuffer.  Commands listed in
+`consult-migemo-exclude-commands' are not expanded."
+  (let* ((components (consult--split-escaped input))
+         (expand (and consult-migemo-expand
+                      (not (memq this-command
+                                 consult-migemo-exclude-commands))))
+         (expanded
+          (mapcar (lambda (x)
+                    (if expand
+                        (consult-migemo--expand-component x)
+                      x))
+                  components)))
+    (cons (mapcar (lambda (x) (consult-migemo--convert-regexp x type))
+                  expanded)
+          (let ((regexps (seq-filter #'consult--valid-regexp-p expanded)))
+            (when regexps
+              (apply-partially #'consult--highlight-regexps regexps ignore-case))))))
+
+;;;; Mode plumbing
+
+(defun consult-migemo--install-orderless ()
+  "Append `consult-migemo-dispatcher' to `orderless-style-dispatchers'."
+  (when (boundp 'orderless-style-dispatchers)
+    ;; Append, so dispatchers like `orderless-affix-dispatch' run first.
+    (add-to-list 'orderless-style-dispatchers #'consult-migemo-dispatcher t)))
+
+(defun consult-migemo--remove-orderless ()
+  "Remove `consult-migemo-dispatcher' from `orderless-style-dispatchers'."
+  (when (boundp 'orderless-style-dispatchers)
+    (setq orderless-style-dispatchers
+          (delq #'consult-migemo-dispatcher orderless-style-dispatchers))))
+
+(defun consult-migemo--install-compiler ()
+  "Install `consult-migemo-regexp-compiler' as `consult--regexp-compiler'."
+  (when (consult-migemo--has-compiler-seam)
+    (unless (eq consult--regexp-compiler #'consult-migemo-regexp-compiler)
+      (setq consult-migemo--saved-regexp-compiler consult--regexp-compiler)
+      (setq consult--regexp-compiler #'consult-migemo-regexp-compiler))))
+
+(defun consult-migemo--remove-compiler ()
+  "Restore the regular expression compiler saved when the mode was enabled."
+  (when (eq consult--regexp-compiler #'consult-migemo-regexp-compiler)
+    (setq consult--regexp-compiler
+          (or consult-migemo--saved-regexp-compiler
+              #'consult--default-regexp-compiler))
+    (setq consult-migemo--saved-regexp-compiler nil)))
+
+;;;###autoload
+(define-minor-mode consult-migemo-mode
+  "Globally enable migemo expansion for Consult.
+
+Enabling the mode installs two adapters:
+
+- `consult-migemo-dispatcher' for `orderless' (synchronous commands
+  like `consult-line').
+- `consult-migemo-regexp-compiler' as `consult--regexp-compiler'
+  (asynchronous commands like `consult-ripgrep', plus
+  `consult-line-multi', which passes the `emacs' type).
+
+Expansion of ASCII input is controlled by
+`consult-migemo-expand-ascii'."
+  :global t
+  :group 'consult-migemo
+  (if consult-migemo-mode
+      (progn
+        (consult-migemo--install-compiler)
+        (consult-migemo--install-orderless)
+        (add-hook 'minibuffer-setup-hook #'consult-migemo--setup-prompt 90)
+        (consult-migemo--available-p))
+    (consult-migemo--remove-compiler)
+    (consult-migemo--remove-orderless)
+    (remove-hook 'minibuffer-setup-hook #'consult-migemo--setup-prompt)))
+
+;; Load orderless after this package: install the dispatcher then.
+(with-eval-after-load 'orderless
+  (when (bound-and-true-p consult-migemo-mode)
+    (consult-migemo--install-orderless)))
+
+;;;; Interactive commands
+
+;;;###autoload
+(defvar consult-migemo-keymap
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "M-m") #'consult-migemo-toggle)
+    map)
+  "Keymap holding the `consult-migemo' minibuffer bindings.
+
+The package does not bind this keymap itself.  Splice it into the
+commands you want via `consult-customize'.
+
+The value is a plain sparse keymap: `consult--setup-keymap' composes
+the command `:keymap' with the minibuffer maps, and the global map is
+already active in the minibuffer, so no merging with
+`current-global-map' is needed.
+
+  (with-eval-after-load \\='consult
+    (consult-customize consult-line consult-ripgrep
+                       :keymap consult-migemo-keymap))")
+
+;;;###autoload
+(defun consult-migemo-toggle ()
+  "Toggle migemo expansion.
+
+Flips the global `consult-migemo-expand'.  The setting is sticky and
+applies to all Consult commands for the rest of the session, not
+just the current minibuffer.
+
+Synchronous commands are refiltered immediately when Vertico is
+loaded.  Asynchronous commands pick up the change on the next input
+change, since their current candidates were already produced with
+the previous setting.
+
+If the prompt was built with `consult-migemo-prompt', the status
+text in it is rewritten in place, so the prompt never contradicts
+the state."
+  (interactive)
+  (setq consult-migemo-expand (not consult-migemo-expand))
+  (when (fboundp 'vertico--exhibit)
+    (vertico--exhibit))
+  (consult-migemo--refresh-prompt)
+  (minibuffer-message "Consult-migemo: %s"
+                      (if consult-migemo-expand "on" "off")))
+
+;;;; Prompt annotation
+
+(defun consult-migemo--toggle-key ()
+  "Return a description of the key that runs `consult-migemo-toggle'.
+
+Searched in `consult-migemo-keymap' first (the keymap users splice
+into commands), then `vertico-map', `minibuffer-local-map' and the
+global map.  Return nil when the command is not bound anywhere."
+  (let ((maps (list consult-migemo-keymap
+                    (bound-and-true-p vertico-map)
+                    minibuffer-local-map
+                    (current-global-map))))
+    (seq-some (lambda (map)
+                (when (keymapp map)
+                  ;; FIRSTONLY returns one key sequence (vector or string).
+                  (let ((key (where-is-internal #'consult-migemo-toggle map t)))
+                    (when key
+                      (key-description (if (consp key) (car key) key))))))
+              maps)))
+
+(defun consult-migemo-status ()
+  "Return a short indicator of the current migemo state.
+
+The result is "[Migemo is on]" when expansion is enabled, and
+"[M-m for migemo]" (with the actual binding) when it is disabled."
+  (if consult-migemo-expand
+      "[Migemo is on]"
+    (let ((key (consult-migemo--toggle-key)))
+      (if key
+          (format "[%s for migemo]" key)
+        "[Migemo is off]"))))
+
+(defconst consult-migemo--status-marker "\u200b"
+  "Zero-width placeholder standing in for the status indicator.
+
+It is invisible when no overlay covers it, so a prompt rendered
+without `consult-migemo-mode' still looks sane.")
+
+;;;###autoload
+(defun consult-migemo-prompt (prompt)
+  "Return PROMPT annotated with the migemo state.
+
+`consult-customize' stores `:prompt' values as forms and evaluates
+them again for every command invocation, so pass this as a call:
+
+  (consult-customize consult-line
+                     :prompt (consult-migemo-prompt \"Search: \"))
+
+The state itself is not written into the prompt text.  A zero-width
+placeholder is embedded there and `consult-migemo--setup-prompt'
+displays the status over it with an overlay, so the length of the
+prompt never depends on the state.  That matters: Emacs records the
+prompt width when the minibuffer is set up, and
+`minibuffer-prompt-end' keeps returning that position.  Growing or
+shrinking the prompt text desynchronises it, and the next insertion
+at `minibuffer-prompt-end' fails with `text-read-only'."
+  (let ((base (string-trim-right prompt)))
+    (when (string-suffix-p ":" base)
+      (setq base (string-trim-right (substring base 0 -1))))
+    (concat base " " consult-migemo--status-marker ": ")))
+
+(defvar-local consult-migemo--status-overlay nil
+  "Overlay displaying the migemo status in the current minibuffer.")
+
+(defun consult-migemo--install-status-overlay (end)
+  "Cover the status marker with an overlay, searching up to END.
+
+This renders the status inline, before the trailing \": \" of the
+prompt, and is used when the prompt was built with
+`consult-migemo-prompt'.  Return the overlay, or nil when the marker
+is absent."
+  (save-excursion
+    (goto-char (point-min))
+    (when (search-forward consult-migemo--status-marker end t)
+      (let ((overlay (make-overlay (1- (point)) (point))))
+        (overlay-put overlay 'display (consult-migemo-status))
+        (setq consult-migemo--status-overlay overlay)))))
+
+(defun consult-migemo--install-tail-overlay (end)
+  "Append the status indicator after the prompt ending at END.
+
+Used for commands whose prompt is built by Consult itself, such as
+`consult-ripgrep', where the directory context must be preserved.
+The overlay is empty and zero-width, so the buffer is untouched; it
+follows the pattern of `minibuffer-message'."
+  (let* ((status (concat (consult-migemo-status) " "))
+         (overlay (make-overlay end end nil t t)))
+    ;; Keep the cursor out of the overlay string when the input is empty.
+    (put-text-property 0 1 'cursor t status)
+    (overlay-put overlay 'consult-migemo-tail t)
+    (overlay-put overlay 'priority 1000)
+    (overlay-put overlay 'after-string status)
+    (setq consult-migemo--status-overlay overlay)))
+
+(defun consult-migemo--opted-in-p ()
+  "Return non-nil if the current command spliced our keymap.
+
+That is the opt-in for the automatic prompt indicator: if `M-m` is
+available in this minibuffer, it makes sense to advertise the state.
+Prompts built with `consult-migemo-prompt' do not need this."
+  (eq (plist-get (ignore-errors (consult--customize-get)) :keymap)
+      consult-migemo-keymap))
+
+(defun consult-migemo--setup-prompt ()
+  "Show the migemo status in the current minibuffer prompt.
+
+Runs from `minibuffer-setup-hook', after the prompt has been
+inserted.  The status is rendered inline when the prompt carries
+the marker from `consult-migemo-prompt', and appended after the
+prompt when the current command opted in by customizing `:keymap'."
+  (when (and (minibufferp) (not (overlayp consult-migemo--status-overlay)))
+    (let ((end (minibuffer-prompt-end)))
+      (or (consult-migemo--install-status-overlay end)
+          (when (consult-migemo--opted-in-p)
+            (consult-migemo--install-tail-overlay end))
+          nil))))
+
+(defun consult-migemo--refresh-prompt ()
+  "Update the migemo status shown in the current minibuffer prompt.
+
+Only the overlay is touched, never the buffer text, so
+`minibuffer-prompt-end' stays valid."
+  (when (overlayp consult-migemo--status-overlay)
+    (if (overlay-get consult-migemo--status-overlay 'consult-migemo-tail)
+        (let ((status (concat (consult-migemo-status) " ")))
+          (put-text-property 0 1 'cursor t status)
+          (overlay-put consult-migemo--status-overlay 'after-string status))
+      (overlay-put consult-migemo--status-overlay 'display
+                   (consult-migemo-status))))
+  (consult-migemo--setup-prompt))
+
+;;;###autoload
+(defun consult-migemo-verify-setup ()
+  "Report the state of the `consult-migemo' setup in a buffer."
+  (interactive)
+  (let ((dictionary (consult-migemo--resolve-dictionary))
+        (consult-version (consult-migemo--consult-version)))
+    (with-current-buffer (get-buffer-create "*consult-migemo-setup*")
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert "Consult-migemo setup\n"
+                "====================\n\n")
+        (insert (format "mode:                  %s\n"
+                        (if (bound-and-true-p consult-migemo-mode)
+                            "enabled" "disabled")))
+        (insert (format "expand (sticky):       %s\n"
+                        (if consult-migemo-expand "on" "off")))
+        (insert (format "min length:            %s\n"
+                        consult-migemo-min-length))
+        (insert (format "exclude commands:      %S\n"
+                        consult-migemo-exclude-commands))
+        (insert (format "expand ascii:          %s\n"
+                        (if consult-migemo-expand-ascii "on" "off")))
+        (insert (format "toggle key:            %s\n"
+                        (or (consult-migemo--toggle-key) "unbound")))
+        (insert (format "prompt indicator:      %s\n"
+                        (consult-migemo-status)))
+        (insert "\n")
+        (insert (format "cmigemo executable:    %s\n"
+                        (or (and (boundp 'migemo-command)
+                                 (stringp migemo-command)
+                                 (executable-find migemo-command))
+                            "not found")))
+        (insert (format "dictionary:            %s\n"
+                        (or dictionary "not found")))
+        (insert (format "migemo available:      %s\n"
+                        (if (consult-migemo--available-p) "yes" "no")))
+        (insert "\n")
+        (insert (format "orderless loaded:      %s\n"
+                        (if (featurep 'orderless) "yes" "no")))
+        (insert (format "dispatcher installed:  %s\n"
+                        (if (and (boundp 'orderless-style-dispatchers)
+                                 (memq #'consult-migemo-dispatcher
+                                       orderless-style-dispatchers))
+                            "yes" "no")))
+        (insert (format "compiler seam:         %s\n"
+                        (if (consult-migemo--has-compiler-seam) "yes" "no")))
+        (insert (format "compiler installed:    %s\n"
+                        (if (eq consult--regexp-compiler
+                                #'consult-migemo-regexp-compiler)
+                            "yes" "no")))
+        (insert (format "consult version:       %s\n" consult-version)))
+      (special-mode)
+      (goto-char (point-min)))
+    (pop-to-buffer (get-buffer-create "*consult-migemo-setup*"))))
+
+;;;; Optional command-scoped wrapper
+
+(defun consult-migemo--ripgrep-builder (paths)
+  "Create a ripgrep builder for PATHS that always uses migemo.
+
+The `let' binding must be inside the returned builder: the builder
+closure is called later, asynchronously, for every input change."
+  (let ((inner (consult--ripgrep-make-builder paths)))
+    (lambda (input)
+      (let ((consult--regexp-compiler #'consult-migemo-regexp-compiler))
+        (funcall inner input)))))
+
+;;;###autoload
+(defun consult-migemo-ripgrep (&optional dir initial)
+  "Search with `rg' for files in DIR with INITIAL input.
+Like `consult-ripgrep', but uses migemo expansion regardless of
+whether `consult-migemo-mode' is enabled."
+  (interactive "P")
+  (consult--grep "Ripgrep" #'consult-migemo--ripgrep-builder dir initial))
+
+(provide 'consult-migemo)
+;;; consult-migemo.el ends here

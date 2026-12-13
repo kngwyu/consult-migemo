@@ -1,0 +1,18 @@
+# Byte-compiled files
+*.elc
+
+# Generated autoloads
+*-autoloads.el
+
+# Build output
+/dist/
+/build/
+
+# Test artifacts
+/test/*.elc
+*~
+\#*\#
+.\#*
+
+# AI
+plan.md

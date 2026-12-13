@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## 0.1.0
+
+Initial release.
+
+- Add `consult-migemo-mode`, a global minor mode connecting migemo
+  (cmigemo) to Consult.
+- Add an orderless style dispatcher (`consult-migemo-dispatcher`) that
+  expands input components into Emacs regexps for synchronous
+  commands such as `consult-line`, `consult-line-multi`,
+  `consult-outline`, and `consult-imenu`.
+- Add `consult-migemo-regexp-compiler`, a drop-in replacement for
+  `consult--default-regexp-compiler` that expands components
+  for asynchronous commands such as `consult-ripgrep`, `consult-grep`,
+  `consult-fd`, and `consult-man`.
+- Normalize cmigemo's Emacs syntax class `\s-` to `\s` for PCRE and
+  POSIX ERE output, so patterns like `漢\s-*字` match `漢字` with
+  `rg -P`. The `emacs`/`basic` syntaxes are left untouched.
+- Only expand components containing non-ASCII characters. ASCII input
+  is passed through byte-for-byte, so plain searches are unaffected and
+  `--smart-case` keeps working.
+- Expand ASCII (romanized) input by default, matching isearch with
+  `migemo-mode`, so `ichi` reaches `市` and `位置`. New options
+  `consult-migemo-expand-ascii` (default `t`) and
+  `consult-migemo-ascii-min-length` (default `2`, since a single roman
+  letter expands to an enormous character class) control it.
+- Build the highlight function from the migemo-expanded Emacs regexps,
+  so kana input highlights the matched kanji.
+- Add `consult-migemo-expand`, `consult-migemo-min-length`,
+  `consult-migemo-expand-ascii`, `consult-migemo-ascii-min-length`,
+  `consult-migemo-exclude-commands`, and
+  `consult-migemo-dictionary-candidates` customization options.
+- Add `consult-migemo-toggle` and `consult-migemo-keymap` (`M-m`),
+  which users splice into Consult commands via `consult-customize`.
+- Add `consult-migemo-prompt` and `consult-migemo-status`, so a prompt
+  can show `[Migemo is on]` / `[M-m for migemo]` (with the actual
+  binding).  The indicator is an overlay over a zero-width placeholder,
+  so the prompt length is independent of the state and `M-m` can update
+  it without corrupting `minibuffer-prompt-end`.  Commands that splice
+  `consult-migemo-keymap' get the same indicator appended after their
+  prompt (e.g. `Ripgrep (Project foo): [Migemo is on]`), so
+  `consult-ripgrep` and `consult-fd` need no `:prompt` override and keep
+  their directory context.
+- Add `consult-migemo-verify-setup` for diagnostics.
+- Add `consult-migemo-ripgrep`, a command-scoped wrapper that always
+  uses migemo expansion.
+- Cache expansions, resolve the migemo dictionary from common install
+  locations, and warn once when migemo is unavailable.  Switching the
+  dictionary restarts a running cmigemo process and drops the
+  expansion cache, since a live cmigemo keeps answering from the
+  dictionary it was started with.

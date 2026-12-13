@@ -1,0 +1,283 @@
+# consult-migemo — アーキテクチャ
+
+Migemo (cmigemo) を Consult に接続するパッケージの設計メモ。
+
+## 1. 問題: consult の入力には 2 つの行き先がある
+
+| コマンド種別 | 例 | 入力の扱い | 必要なアダプタ |
+|---|---|---|---|
+| 同期リスト | `consult-line`, `consult-line-multi`, `consult-outline`, `consult-imenu`, `consult-mark` | `consult--read` の候補を `completion-styles`（orderless）で Emacs 内フィルタ | orderless style dispatcher |
+| 非同期 | `consult-ripgrep`, `consult-grep`, `consult-git-grep`, `consult-fd`, `consult-man`, `consult-find` | 入力がそのまま外部プロセスの引数（`rg -e PATTERN`）になる | `consult--regexp-compiler` の差し替え |
+
+`orderless` は同期リストでしか呼ばれないので、非同期コマンドには
+`consult--regexp-compiler`（consult が public な seam として明記している
+`defvar`）を使う。1 個のプリミティブ（`migemo-get-pattern`）を 2 つの
+アダプタが共有する構造。
+
+```
+consult-migemo--pattern (str -> Emacs regexp | nil)
+        │
+        ├─ consult-migemo-dispatcher        … 同期: orderless-regexp として返す
+        └─ consult-migemo-regexp-compiler   … 非同期: 構文変換して外部プロセスへ
+```
+
+## 2. プリミティブとキャッシュ
+
+- `consult-migemo--pattern`: `migemo-get-pattern` のラッパ。壊れた regexp を
+  返さない（`string-match-p re ""` を `condition-case` で検証）。失敗は `nil`
+  = 「リテラル扱い」。
+- `consult-migemo--expand-component`: `consult-migemo-min-length` と非 ASCII
+  ゲートを通った component だけを展開し、`consult-migemo--cache`
+  (`equal` ハッシュ) にキャッシュする。失敗も「リテラル」としてキャッシュ。
+- `consult-migemo--available-p`: `migemo` のロード + `executable-find` +
+  辞書ファイルの存在を 1 回だけ確認し、結果をキャッシュ。利用不可なら
+  `display-warning` を**一度だけ**出す。
+- `consult-migemo--resolve-dictionary`: 設定済み `migemo-dictionary` が
+  存在すればそれ、無ければ `consult-migemo-dictionary-candidates` の
+  最初の存在パスを採用し `migemo-dictionary` を更新する。
+  cmigemo は辞書が無くても起動して黙ってゴミを返すため、辞書の存在は
+  可用性判定に含める（「一致なし」に見えるのが最悪の失敗モード）。
+  さらに、辞書を差し替えたときは起動中の cmigemo プロセスを
+  `migemo-kill` で落とし、`consult-migemo--cache` も捨てる。
+  起動済みプロセスは起動時の辞書を保持し続けるので、これをしないと
+  可用性チェックが「辞書はある」と言いながらプロセスは壊れた辞書で
+  答え続ける（ガードが無意味になる）。
+
+## 3. orderless アダプタ（同期コマンド）
+
+`consult-migemo-dispatcher` は `consult-migemo-expand` が非 nil で、
+`consult-migemo--expandable-p` が受け付けた component について
+`(orderless-regexp . RE)` を返す。それ以外は `nil`（降りる）。
+
+- migemo の出力は Emacs regexp なので、そのまま `orderless-regexp` スタイル
+  として使える。構文変換は不要。
+- `add-to-list ... t` で `orderless-style-dispatchers` の**末尾**に追加する。
+  `orderless-affix-dispatch` などが先に処理する。
+- `consult-migemo-mode` は両アダプタをグローバルに導入する。orderless が
+  後からロードされるケースは `with-eval-after-load 'orderless` で拾う。
+- `embark-export` 後の通常 completions バッファでも、そのバッファの
+  `completion-styles` が orderless ならそのまま動く（追加コード不要）。
+
+## 4. compiler アダプタ（非同期コマンド）
+
+`consult-migemo-regexp-compiler (input type ignore-case)`:
+
+1. `consult--split-escaped` で component に分割。
+2. `consult-migemo-expand` が非 nil かつ `this-command` が
+   `consult-migemo-exclude-commands` に無いとき、非 ASCII component を
+   `consult-migemo--expand-component` で展開。
+3. 各 component を `consult-migemo--convert-regexp` で `type` の構文に変換。
+4. highlighter は**変換前の Emacs regexp**（展開後）から
+   `consult--highlight-regexps` で作る。これにより「かんじ」と打って
+   「漢字」がヒットしたとき、**漢字側がハイライト**される。
+
+### 4.1 `\s-` → `\s` の正規化（重要）
+
+cmigemo の `--emacs` 出力は、文字間の空白を Emacs の syntax class
+`\s-` で表す:
+
+```
+$ printf '漢字\n' | cmigemo -q --emacs -d /usr/share/cmigemo/utf-8/migemo-dict
+漢\s-*字
+```
+
+`consult--convert-regexp` は `\(?:` `\|` `\_<` などは変換するが、
+`\s-`（syntax class）は変換せずそのまま通す。PCRE では
+`\s-*` = 「空白 + 0 個以上のハイフン」なので `漢 字` には当たるが
+`漢字` には当たらない。そこで変換後に `\s-` → `\s` を後処理する
+（`漢\s-*字` → `漢\s*字`。検証済み: `rg -P` で `漢字`, `漢 字`,
+`漢　字` に一致）。
+
+この後処理は **`pcre` と `extended` のみ**に適用する。`emacs` 構文では
+`\s-` は正しい構文（`\s` 単独は不正）なので、触ると
+`consult-line-multi` が壊れる。この型ゲートは load-bearing。
+
+## 5. 展開ゲート（`consult-migemo--expandable-p`）
+
+cmigemo は ASCII も展開する:
+
+```
+$ cmigemo -q --emacs -w ichi
+\([1一壱壹市弌櫟肆苺莓著１Ｉ]\|i\s-*c\s-*h\s-*i\|い\s-*ち\|...
+```
+
+migemo の本来の用途はローマ字 → かな/漢字 なので、これを展開**する**のが
+正しい（isearch + `migemo-mode` と同じ挙動）。`ichi` で「市」「位置」に
+ヒットする。ゲートは 2 段:
+
+| component | 条件 |
+|---|---|
+| 非 ASCII | 長さ >= `consult-migemo-min-length`（デフォルト 1） |
+| ASCII | `consult-migemo-expand-ascii` が非 nil（デフォルト t）かつ 長さ >= `consult-migemo-ascii-min-length`（デフォルト 2） |
+
+1 文字のローマ字は巨大な文字クラスになる（`a` だけで数百字）ので、
+ASCII 側だけ下限を 2 にしている。`consult-migemo-expand-ascii` を nil に
+すると ASCII は `consult--default-regexp-compiler` と同一の出力になり、
+テスト `consult-migemo-test-compiler-ascii-identical` がそれを固定する。
+
+ゲート判定はキャッシュ参照より**前**に行う。したがって
+`consult-migemo-expand-ascii` を切り替えると即座に反映される
+（キャッシュには展開結果のみが入る）。
+
+## 6. 状態とインターフェース
+
+- `consult-migemo-expand` (デフォルト `t`): **グローバルで sticky** な
+  マスタースイッチ。`consult-migemo-toggle` が反転する。
+  compiler はタイマー文脈（minibuffer ではない）で走るため、compiler は
+  グローバル値だけを読む（buffer-local を作らない）。
+- `consult-migemo-min-length` (デフォルト 1) と
+  `consult-migemo-ascii-min-length` (デフォルト 2) が長さの下限。
+  `migemo-isearch-min-length` は isearch 用の概念なので使わない。
+- `consult-migemo-expand-ascii` (デフォルト `t`): ASCII（ローマ字）展開の
+  可否。
+- `consult-migemo-exclude-commands`: `this-command` で判定する
+  **非同期専用**の除外リスト（`consult-customize` と同じ制約）。
+- toggle の反映:
+  - 同期: `vertico--exhibit` で即再フィルタ。
+  - 非同期: 既に走った `rg` の結果は変わらないので、次の入力変化で反映。
+    フィードバックは `minibuffer-message`。静的なプロンプト文字列に状態を
+    埋め込まない（デフォルト on にした瞬間に嘘になる）。
+- `consult-migemo-keymap` は `M-m` を `consult-migemo-toggle` に束縛する
+  **変数**。パッケージはキーを勝手に張らない。`consult-customize :keymap`
+  にそのまま渡してコマンドごとに splice する。マージは不要:
+  `consult--setup-keymap` が `:keymap` を minibuffer 用マップと composed
+  keymap に組み、global map は minibuffer でもともと active だから。
+- `consult-migemo-mode` (`:global t`): 両アダプタの導入/撤去。
+  compiler は導入前の `consult--regexp-compiler` を保存し、撤去時に
+  自分が入っている場合のみ復元する。
+
+## 6.5 プロンプト表示（`consult-migemo-prompt`）
+
+```
+Search [Migemo is on]:        ; 有効時
+Search [M-m for migemo]:      ; 無効時（実際の束縛から生成）
+```
+
+`consult-customize` の値は**フォームとして保存され、コマンド起動ごとに
+`eval` し直される**（`consult--customize-get`）。したがって `:prompt` に
+関数呼び出しを書けば静的な文字列ではなく動的な値になる:
+
+```elisp
+(consult-customize consult-line :prompt (consult-migemo-prompt "Search: "))
+```
+
+### プロンプトの**長さ**を状態に依存させてはいけない
+
+Emacs は minibuffer をセットアップした時点のプロンプト幅を記録し、
+`minibuffer-prompt-end` はその位置を返し続ける。したがって状態に応じて
+プロンプト文字列を伸縮させると `minibuffer-prompt-end` がずれ、その位置
+（＝ read-only なプロンプトの内側）への挿入が `text-read-only` で落ちる。
+実際 `M-m` でプロンプトを書き換えた直後に
+`Error in post-command-hook (vertico--exhibit): (text-read-only)` が出た。
+
+そのため `consult-migemo-prompt` は状態を**テキストに書かない**:
+
+- プロンプトにはゼロ幅のプレースホルダ `consult-migemo--status-marker`
+  (`\u200b`) を 1 文字だけ埋め込む。状態が変わっても長さは一定。
+- `minibuffer-setup-hook`（深さ 90）で `consult-migemo--setup-prompt` が
+  マーカーを探し、その 1 文字を覆う overlay を作って `display` に
+  状態文字列を表示する。overlay が無ければゼロ幅なので無害。
+- `consult-migemo-toggle` は overlay の `display` を差し替えるだけ。
+  バッファテキストには一切触れない（read-only も
+  `minibuffer-prompt-end` も無傷）。
+- キー表記は `consult-migemo--toggle-key` が
+  `consult-migemo-keymap` → `vertico-map` → `minibuffer-local-map` →
+  global map の順に `where-is-internal` で探す。束縛が無ければ
+  `[Migemo is off]`（キーを約束しない）。
+### 自動モード（`:keymap` を splice したコマンド）
+
+`consult-ripgrep` のプロンプトは consult 自身が
+`consult--directory-prompt` で組み立てる（`Ripgrep (Project foo): `）
+ので、`:prompt` を差し替えるとディレクトリ文脈が消える。そこで
+`consult-migemo--setup-prompt` は次の順で判定する:
+
+1. プロンプトにマーカーがあれば、その 1 文字を overlay で置換（inline）。
+   `Search [Migemo is on]: `
+2. 無ければ、そのコマンドが `:keymap` に `consult-migemo-keymap` を
+   設定しているか（`consult-migemo--opted-in-p`）を見て、そうなら
+   `(minibuffer-prompt-end)` に**空の overlay** を作り `after-string` で
+   状態を後置する。`Ripgrep (Project foo): [Migemo is on] `
+   `minibuffer-message` と同じ手法（zero-width overlay + `after-string`
+   + `priority`）。バッファは一切変更しない。
+3. どちらでもなければ何もしない。
+
+これにより `consult-ripgrep` / `consult-fd` は設定なしで状態を表示し、
+ディレクトリ文脈も保たれる。`consult-migemo-prompt` を使ったコマンドは
+inline 表示のまま。
+
+## 7. カバレッジと非対応
+
+- `consult-line-multi` は `consult--regexp-compiler` を type `emacs` で
+  呼ぶ（consult.el:3358）。グローバルな compiler 差し替えで migemo が効く。
+  型ゲートにより `\s-` は温存され、有効な Emacs regexp のまま。
+- `consult-find` は **非対応**。type は `emacs`/`basic` で、GNU find には
+  Emacs syntax class も非キャプチャグループも無い。`basic` は
+  `consult--convert-regexp` が素通しするため、migemo pattern は壊れる。
+  特別扱いせず、非対応として文書化する。
+- `consult-grep`（`extended`）は動作するが、migemo の巨大な alternation と
+  `consult--join-regexps` の permutation 結合（3 語で打ち切り）により
+  複数語で破綻しやすい。`rg`（`pcre`）を推奨。
+- `-F`/`--fixed-strings` 指定時は builder が compiler を通らないので
+  migemo は適用されない（正しい挙動）。
+
+### 7.1 効かないように見える落とし穴
+
+- **`consult-async-min-input`（デフォルト 3）**: 非同期コマンドは入力が
+  3 文字未満だと builder を呼ばない（`consult--async-split` が `""` を渡す）。
+  「漢字」「日本」のような 2 文字の日本語はこれで**一切検索されない**。
+  `consult-line` など同期系にはこの下限が無いので「consult-line では効くのに
+  consult-ripgrep では効かない」という非対称に見える。2 文字で使いたければ
+  `(setq consult-async-min-input 2)`。
+- **`consult-migemo-expand` は sticky**: `M-m`（`consult-migemo-toggle`）は
+  セッション全体の設定を反転する。以前の設定では `M-m` が「有効化」だった
+  ため、癖で押すと**無効化**される。`consult-migemo-verify-setup` の
+  `expand (sticky)` 行で確認できる。
+- **ASCII 入力の展開**は `consult-migemo-expand-ascii`（デフォルト t）で
+  制御する。以前は非 ASCII ゲートで ASCII を常に素通ししていたため、
+  `ichi` が「市」「位置」にヒットせず isearch と挙動が食い違っていた。
+  1 文字のローマ字は巨大な文字クラス（`a` だけで数百字）に膨れるので、
+  `consult-migemo-ascii-min-length`（デフォルト 2）で下限を切る。
+
+## 8. 任意のコマンドスコープ
+
+`consult-migemo-ripgrep` は `consult--ripgrep-make-builder` を包み、
+**返される builder の内側**で `consult--regexp-compiler` を `let` 束縛する。
+builder の closure は入力変化ごとに後から非同期に呼ばれるため、
+`consult--grep` 呼び出しの周りで束縛しても効かない。
+
+## 9. テスト
+
+`test/consult-migemo-tests.el`（ERT）:
+
+- ユニット（外部プロセス不要）: ASCII 素通し、最小長ゲート、失敗の
+  キャッシュ、dispatcher の nil / `orderless-regexp`、ASCII 入力の
+  byte-identical、highlighter が展開後 regexp 由来であること、
+  `\s-` 正規化の型ゲート、辞書解決、可用性チェックと警告 1 回。
+- 統合（実 cmigemo + `rg`、`skip-unless` でゲート）: 可用性、
+  `consult-migemo--pattern`、`pcre` pipeline（`漢字`/`かんじ`/`カンジ`
+  一致、`kanji`/`日本` 不一致）、複数語 lookahead。
+
+実行:
+
+```
+emacs -Q --batch -L . \
+  -L ~/.emacs.d/straight/build/consult \
+  -L ~/.emacs.d/straight/build/compat \
+  -L ~/.emacs.d/straight/build/orderless \
+  -L ~/.emacs.d/straight/build/migemo \
+  -l test/consult-migemo-tests.el -f ert-run-tests-batch-and-exit
+```
+
+## 10. 手動チェックリスト
+
+- [ ] `consult-ripgrep` で `かんじ` → 漢字の行がヒットする。
+- [ ] `consult-line` で `かんじ` → 漢字の行がヒットする。
+- [ ] `consult-line-multi` で `かんじ` → 複数バッファの漢字がヒットする。
+- [ ] `M-m`（keymap を splice した場合）で toggle → 同期は即再フィルタ、
+      非同期は次のキー入力で再検索。
+- [ ] `consult-find` は非対応（migemo 無効のまま）。
+- [ ] `embark-export` 後も dispatcher が効く。
+- [ ] `consult-migemo-verify-setup` が実行ファイル・辞書・seam を報告する。
+- [ ] プロンプトが `Search [Migemo is on]: ` と表示され、minibuffer 内で
+      `M-m` を押すと `[M-m for migemo]` に**その場で**変わり、
+      `text-read-only` が出ないこと。
