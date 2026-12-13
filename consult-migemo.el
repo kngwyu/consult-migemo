@@ -1,12 +1,11 @@
 ;;; consult-migemo.el --- Migemo integration for Consult -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2025 The consult-migemo authors
+;; Copyright (C) 2026 Yuji Kanagawa
 
-;; Author: The consult-migemo authors
+;; Author: Yuji Kanagawa <yuji.kngw.80s.revive@gmail.com>
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "28.1") (consult "1.8") (migemo "1.9"))
 ;; Keywords: matching, convenience, i18n
-;; URL: https://example.invalid/consult-migemo
 
 ;; This file is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -276,8 +275,8 @@ components additionally require `consult-migemo-expand-ascii' and
 (defun consult-migemo--expand-component (x)
   "Expand component X with migemo, or return X unchanged.
 
-Expansion is decided by `consult-migemo--expandable-p'.  Results
-(including failures, which fall back to the literal) are cached, so
+Expansion is decided by `consult-migemo--expandable-p'.  Results,
+including failures which fall back to the literal, are cached, so
 the cmigemo process is asked at most once per distinct component.
 The gate is checked before the cache, so disabling
 `consult-migemo-expand-ascii' takes effect immediately."
@@ -482,8 +481,8 @@ global map.  Return nil when the command is not bound anywhere."
 (defun consult-migemo-status ()
   "Return a short indicator of the current migemo state.
 
-The result is "[Migemo is on]" when expansion is enabled, and
-"[M-m for migemo]" (with the actual binding) when it is disabled."
+The result is \"[Migemo is on]\" when expansion is enabled, and
+\"[M-m for migemo]\" with the actual binding when it is disabled."
   (if consult-migemo-expand
       "[Migemo is on]"
     (let ((key (consult-migemo--toggle-key)))

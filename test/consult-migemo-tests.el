@@ -1,6 +1,6 @@
 ;;; consult-migemo-tests.el --- Tests for consult-migemo -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2025 The consult-migemo authors
+;; Copyright (C) 2026 Yuji Kanagawa
 
 ;; This file is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
