@@ -138,13 +138,15 @@ ASCII 側だけ下限を 2 にしている。`consult-migemo-expand-ascii` を n
     フィードバックは `minibuffer-message`。静的なプロンプト文字列に状態を
     埋め込まない（デフォルト on にした瞬間に嘘になる）。
 - `consult-migemo-keymap` は `M-m` を `consult-migemo-toggle` に束縛する
-  **変数**。パッケージはキーを勝手に張らない。`consult-customize :keymap`
-  にそのまま渡してコマンドごとに splice する。マージは不要:
-  `consult--setup-keymap` が `:keymap` を minibuffer 用マップと composed
-  keymap に組み、global map は minibuffer でもともと active だから。
+  **変数**。`consult-migemo-mode` が Consult minibuffer のローカルマップに
+  自動で合成するため、ユーザー側でコマンドごとに `consult-customize
+  :keymap` する必要はない。既存のローカルマップ（ユーザー束縛や Consult の
+  narrowing/preview マップ）を優先する composed keymap にするので、`M-m`
+  を上書きしない。`consult-migemo-keymap` を直接 splice する使い方も残る。
 - `consult-migemo-mode` (`:global t`): 両アダプタの導入/撤去。
   compiler は導入前の `consult--regexp-compiler` を保存し、撤去時に
-  自分が入っている場合のみ復元する。
+  自分が入っている場合のみ復元する。Consult のプロンプト表示とキーマップも
+  minibuffer-setup フックで自動導入する（6.5）。
 
 ## 6.5 プロンプト表示（`consult-migemo-prompt`）
 
@@ -174,9 +176,10 @@ Emacs は minibuffer をセットアップした時点のプロンプト幅を�
 
 - プロンプトにはゼロ幅のプレースホルダ `consult-migemo--status-marker`
   (`\u200b`) を 1 文字だけ埋め込む。状態が変わっても長さは一定。
-- `minibuffer-setup-hook`（深さ 90）で `consult-migemo--setup-prompt` が
+- `minibuffer-setup-hook`（深さ 100）で `consult-migemo--setup-prompt` が
   マーカーを探し、その 1 文字を覆う overlay を作って `display` に
-  状態文字列を表示する。overlay が無ければゼロ幅なので無害。
+  状態文字列を表示する。overlay が無ければゼロ幅なので無害。深さ 100 は
+  Consult 自身の minibuffer セットアップより後であるための値。
 - `consult-migemo-toggle` は overlay の `display` を差し替えるだけ。
   バッファテキストには一切触れない（read-only も
   `minibuffer-prompt-end` も無傷）。
@@ -184,26 +187,37 @@ Emacs は minibuffer をセットアップした時点のプロンプト幅を�
   `consult-migemo-keymap` → `vertico-map` → `minibuffer-local-map` →
   global map の順に `where-is-internal` で探す。束縛が無ければ
   `[Migemo is off]`（キーを約束しない）。
-### 自動モード（`:keymap` を splice したコマンド）
+### 自動モード（全 Consult minibuffer、ユーザー設定不要）
 
 `consult-ripgrep` のプロンプトは consult 自身が
 `consult--directory-prompt` で組み立てる（`Ripgrep (Project foo): `）
-ので、`:prompt` を差し替えるとディレクトリ文脈が消える。そこで
-`consult-migemo--setup-prompt` は次の順で判定する:
+ので、`:prompt` を差し替えるとディレクトリ文脈が消える。また
+`consult-migemo-mode` はユーザー定義のラッパーコマンド（`consult-line` や
+`consult--grep` を呼ぶだけの関数）も含めて表示・キーを提供すべきで、
+コマンドを列挙する `consult-customize` をユーザーに書かせるのは筋が悪い。
+そこで `consult-migemo--setup-prompt` は次の順で判定する:
 
 1. プロンプトにマーカーがあれば、その 1 文字を overlay で置換（inline）。
    `Search [Migemo is on]: `
-2. 無ければ、そのコマンドが `:keymap` に `consult-migemo-keymap` を
-   設定しているか（`consult-migemo--opted-in-p`）を見て、そうなら
+2. 無ければ、現在の minibuffer が Consult のものか
+   （`consult-migemo--consult-minibuffer-p`）を見る。`consult--read` と
+   `consult--prompt` はセットアップ時に
+   `minibuffer-default-add-function` を buffer-local にするので、深さ 100 の
+   フックからはこのローカル束縛の有無で判定できる。Consult なら
    `(minibuffer-prompt-end)` に**空の overlay** を作り `after-string` で
    状態を後置する。`Ripgrep (Project foo): [Migemo is on] `
    `minibuffer-message` と同じ手法（zero-width overlay + `after-string`
    + `priority`）。バッファは一切変更しない。
-3. どちらでもなければ何もしない。
+3. Consult でなくても、互換用に `:keymap` に `consult-migemo-keymap` を
+   設定していれば（`consult-migemo--opted-in-p`）同じ後置表示を行う。
+4. どちらでもなければ何もしない。
 
-これにより `consult-ripgrep` / `consult-fd` は設定なしで状態を表示し、
-ディレクトリ文脈も保たれる。`consult-migemo-prompt` を使ったコマンドは
-inline 表示のまま。
+インジケータを表示するときは `consult-migemo-keymap` を現在のローカルマップの
+後ろに composed keymap として合成する（`consult-migemo--install-keymap`）。
+既存のローカルマップが優先されるのでユーザー束縛は壊さない。これにより
+`consult-ripgrep` / `consult-fd` や自作ラッパーは**設定なしで**状態表示と
+`M-m` を得て、ディレクトリ文脈も保たれる。`consult-migemo-prompt` を使った
+コマンドは従来通り inline 表示になる。
 
 ## 7. カバレッジと非対応
 
@@ -273,7 +287,7 @@ emacs -Q --batch -L . \
 - [ ] `consult-ripgrep` で `かんじ` → 漢字の行がヒットする。
 - [ ] `consult-line` で `かんじ` → 漢字の行がヒットする。
 - [ ] `consult-line-multi` で `かんじ` → 複数バッファの漢字がヒットする。
-- [ ] `M-m`（keymap を splice した場合）で toggle → 同期は即再フィルタ、
+- [ ] `M-m`（自動導入されたキーマップ）で toggle → 同期は即再フィルタ、
       非同期は次のキー入力で再検索。
 - [ ] `consult-find` は非対応（migemo 無効のまま）。
 - [ ] `embark-export` 後も dispatcher が効く。

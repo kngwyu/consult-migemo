@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Yuji Kanagawa
 
 ;; Author: Yuji Kanagawa <yuji.kngw.80s.revive@gmail.com>
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "28.1") (consult "1.8") (migemo "1.9"))
 ;; Keywords: matching, convenience, i18n
 
@@ -53,29 +53,21 @@
 ;;   (require 'consult-migemo)
 ;;   (consult-migemo-mode 1)
 ;;
-;; Optionally give the Consult minibuffers an in-minibuffer toggle.
-;; `consult--setup-keymap' composes the command `:keymap' with the
-;; minibuffer maps, and the global map is already active there, so a
-;; plain sparse keymap is all that is needed.
+;; In Consult minibuffers the mode automatically provides `M-m' for
+;; `consult-migemo-toggle' and shows the migemo state after the prompt,
+;; e.g. "Ripgrep (Project foo): [Migemo is on]".  This covers every
+;; Consult command, including user-defined wrappers that call
+;; `consult--read' underneath, so no per-command `consult-customize'
+;; calls are required.  `consult-migemo-keymap' is still available for
+;; manual splicing or overriding.
 ;;
-;;   (with-eval-after-load 'consult
-;;     (consult-customize consult-line consult-ripgrep
-;;                        :keymap consult-migemo-keymap))
-;;
-;; The prompt can show the state.  `consult-customize' stores :prompt as
-;; a form and re-evaluates it for every invocation, so pass a call:
+;; Prompts can show the state inline via `consult-migemo-prompt':
 ;;
 ;;   (consult-customize consult-line
 ;;                      :prompt (consult-migemo-prompt "Search: "))
 ;;
 ;; which renders "Search [Migemo is on]: " or
 ;; "Search [M-m for migemo]: " (with the actual binding).
-;;
-;; Commands that only splice `consult-migemo-keymap' get the indicator
-;; appended after their prompt automatically, e.g.
-;; "Ripgrep (Project foo): [Migemo is on]", so commands whose prompt
-;; Consult builds itself (`consult-ripgrep', `consult-fd') keep their
-;; directory context.
 
 ;;; Code:
 
@@ -402,7 +394,7 @@ Expansion of ASCII input is controlled by
       (progn
         (consult-migemo--install-compiler)
         (consult-migemo--install-orderless)
-        (add-hook 'minibuffer-setup-hook #'consult-migemo--setup-prompt 90)
+        (add-hook 'minibuffer-setup-hook #'consult-migemo--setup-prompt 100)
         (consult-migemo--available-p))
     (consult-migemo--remove-compiler)
     (consult-migemo--remove-orderless)
@@ -422,8 +414,10 @@ Expansion of ASCII input is controlled by
     map)
   "Keymap holding the `consult-migemo' minibuffer bindings.
 
-The package does not bind this keymap itself.  Splice it into the
-commands you want via `consult-customize'.
+`consult-migemo-mode' installs this keymap in every Consult minibuffer
+automatically, without overriding user bindings.  The variable remains
+available for explicit splicing via `consult-customize' or for use
+outside a Consult command.
 
 The value is a plain sparse keymap: `consult--setup-keymap' composes
 the command `:keymap' with the minibuffer maps, and the global map is
@@ -555,23 +549,58 @@ follows the pattern of `minibuffer-message'."
 (defun consult-migemo--opted-in-p ()
   "Return non-nil if the current command spliced our keymap.
 
-That is the opt-in for the automatic prompt indicator: if `M-m` is
-available in this minibuffer, it makes sense to advertise the state.
-Prompts built with `consult-migemo-prompt' do not need this."
+This is retained for compatibility with manual `consult-customize'
+setups.  Consult minibuffers are integrated automatically without it.
+Prompts built with `consult-migemo-prompt' do not need this either."
   (eq (plist-get (ignore-errors (consult--customize-get)) :keymap)
       consult-migemo-keymap))
 
-(defun consult-migemo--setup-prompt ()
-  "Show the migemo status in the current minibuffer prompt.
+(defun consult-migemo--consult-minibuffer-p ()
+  "Return non-nil if the current minibuffer was set up by Consult.
 
-Runs from `minibuffer-setup-hook', after the prompt has been
-inserted.  The status is rendered inline when the prompt carries
-the marker from `consult-migemo-prompt', and appended after the
-prompt when the current command opted in by customizing `:keymap'."
+Both `consult--read' and `consult--prompt' make
+`minibuffer-default-add-function' buffer-local during minibuffer
+setup.  Since `consult-migemo--setup-prompt' runs at hook depth 100,
+that local binding is already visible here.  This lets the mode cover
+every Consult command, including user wrappers, without per-command
+`consult-customize' configuration."
+  (and (minibufferp)
+       (local-variable-p 'minibuffer-default-add-function)))
+
+(defvar-local consult-migemo--keymap-installed nil
+  "Non-nil if `consult-migemo-keymap' was installed in this minibuffer.")
+
+(defun consult-migemo--install-keymap ()
+  "Make `consult-migemo-keymap' available in the current minibuffer.
+
+The existing local map keeps precedence, so user bindings are not
+overridden."
+  (unless consult-migemo--keymap-installed
+    (setq consult-migemo--keymap-installed t)
+    (use-local-map
+     (make-composed-keymap
+      (list (current-local-map) consult-migemo-keymap)))))
+
+(defun consult-migemo--setup-prompt ()
+  "Show the migemo status and toggle key in the current minibuffer.
+
+Runs from `minibuffer-setup-hook', after Consult has set up the
+minibuffer.  The status is rendered inline when the prompt carries the
+marker from `consult-migemo-prompt'.  Otherwise it is appended after
+the prompt in any Consult minibuffer, including user wrappers around
+Consult commands.  Whenever an indicator is shown, `M-m' is made
+available via `consult-migemo-keymap', so users do not need to
+configure each command with `consult-customize'."
   (when (and (minibufferp) (not (overlayp consult-migemo--status-overlay)))
-    (let ((end (minibuffer-prompt-end)))
-      (or (consult-migemo--install-status-overlay end)
-          (when (consult-migemo--opted-in-p)
+    (let* ((end (minibuffer-prompt-end))
+           (inline (consult-migemo--install-status-overlay end))
+           (tail (and (not inline)
+                      (or (consult-migemo--consult-minibuffer-p)
+                          (consult-migemo--opted-in-p)))))
+      (when (or inline tail)
+        (consult-migemo--install-keymap))
+      (or inline
+          (when tail
             (consult-migemo--install-tail-overlay end))
           nil))))
 

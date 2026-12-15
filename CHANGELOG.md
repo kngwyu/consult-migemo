@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.2.0
+
+- Make `consult-migemo-mode` self-configuring for Consult minibuffers.
+  It now installs `consult-migemo-keymap` (`M-m`) and the status
+  indicator automatically in every Consult minibuffer, including
+  user-defined wrappers around Consult commands.  Per-command
+  `consult-customize` calls for `:keymap` and `:prompt` are no longer
+  required, and existing customizations keep working.
+- Detect Consult minibuffers from Consult's buffer-local
+  `minibuffer-default-add-function` at `minibuffer-setup-hook` depth
+  100, after Consult has completed its own minibuffer setup.
+
 ## 0.1.0
 
 Initial release.

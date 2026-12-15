@@ -375,6 +375,48 @@ later insertions fail with `text-read-only'."
   (cl-letf (((symbol-function 'consult--customize-get) #'ignore))
     (should-not (consult-migemo--opted-in-p))))
 
+(ert-deftest consult-migemo-test-consult-minibuffer-p ()
+  "A local `minibuffer-default-add-function' marks a Consult minibuffer."
+  (with-temp-buffer
+    (cl-letf (((symbol-function 'minibufferp) (lambda (&optional _) t)))
+      (should-not (consult-migemo--consult-minibuffer-p))
+      (setq-local minibuffer-default-add-function #'ignore)
+      (should (consult-migemo--consult-minibuffer-p)))))
+
+(ert-deftest consult-migemo-test-install-keymap ()
+  "The automatic keymap adds M-m without overriding user bindings."
+  (with-temp-buffer
+    (consult-migemo--install-keymap)
+    (should (eq (lookup-key (current-local-map) (kbd "M-m"))
+                #'consult-migemo-toggle)))
+  (with-temp-buffer
+    (let ((map (make-sparse-keymap)))
+      (define-key map (kbd "M-m") #'ignore)
+      (use-local-map map)
+      (consult-migemo--install-keymap)
+      (should (eq (lookup-key (current-local-map) (kbd "M-m")) #'ignore)))))
+
+(ert-deftest consult-migemo-test-setup-prompt-auto ()
+  "Consult minibuffers get the indicator and keymap without opt-in.
+User-defined wrappers around Consult commands are also Consult
+minibuffers, so they are covered by the same detection."
+  (with-temp-buffer
+    (insert "Ripgrep (Project foo): ")
+    (setq-local minibuffer-default-add-function #'ignore)
+    (let ((consult-migemo--status-overlay nil)
+          (consult-migemo--keymap-installed nil)
+          (consult-migemo-expand t))
+      (cl-letf (((symbol-function 'minibufferp) (lambda (&optional _) t))
+                ((symbol-function 'minibuffer-prompt-end) (lambda () (point-max)))
+                ((symbol-function 'consult-migemo--opted-in-p) #'ignore))
+        (consult-migemo--setup-prompt))
+      (should (overlayp consult-migemo--status-overlay))
+      (should (overlay-get consult-migemo--status-overlay 'consult-migemo-tail))
+      (should (equal (overlay-get consult-migemo--status-overlay 'after-string)
+                     "[Migemo is on] "))
+      (should (eq (lookup-key (current-local-map) (kbd "M-m"))
+                  #'consult-migemo-toggle)))))
+
 (ert-deftest consult-migemo-test-prompt-precedence ()
   "The inline marker wins over the appended indicator."
   (with-temp-buffer
