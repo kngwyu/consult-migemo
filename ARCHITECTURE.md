@@ -311,6 +311,10 @@ emacs -Q --batch -L . \
   -l test/consult-migemo-tests.el -f ert-run-tests-batch-and-exit
 ```
 
+CI（`.github/workflows/ci.yml`）では Ubuntu 上で `cmigemo` と `ripgrep` を
+インストールし、Emacs 28.1 / 29.4 / 30.1 のマトリクスで、MELPA と ELPA から
+`consult`・`migemo`・`orderless` を入れて byte-compile と上記テストを実行する。
+
 ## 10. 手動チェックリスト
 
 - [ ] `consult-ripgrep` で `かんじ` → 漢字の行がヒットする。
