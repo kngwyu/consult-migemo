@@ -151,12 +151,22 @@ ASCII 側だけ下限を 2 にしている。`consult-migemo-expand-ascii` を n
 ## 6.5 プロンプト表示（`consult-migemo-prompt`）
 
 ```
-Search [Migemo is on]:        ; 有効時
-Search [M-m for migemo]:      ; 無効時（実際の束縛から生成）
+[MIGEMO] Search:              ; 有効時
+[M-m for migemo] Search:       ; 無効時（実際の束縛から生成）
 ```
 
+インジケータの文字列は 2 つのオプションでカスタマイズできる:
+
+- `consult-migemo-indicator-on`（デフォルト `[MIGEMO]`）: 有効時。絵文字（`"🔍"`）
+  など任意の文字列。空文字列なら表示しない。
+- `consult-migemo-indicator-off`（デフォルト `[%s for migemo]`）: 無効時。
+  `format` パターンで、`%s` に `consult-migemo-toggle` の実際の束縛が入る。
+  束縛がどこにも無いときは `%s` に `M-x consult-migemo-toggle` が入る
+  （キーを約束しない、という従来の原則を保つ）。
+
 `consult-customize` の値は**フォームとして保存され、コマンド起動ごとに
-`eval` し直される**（`consult--customize-get`）。したがって `:prompt` に
+`eval` し直される**（`consult--customize-get`、Consult 3.10 以降は
+`consult--customize-args`）。したがって `:prompt` に
 関数呼び出しを書けば静的な文字列ではなく動的な値になる:
 
 ```elisp
@@ -176,6 +186,8 @@ Emacs は minibuffer をセットアップした時点のプロンプト幅を�
 
 - プロンプトにはゼロ幅のプレースホルダ `consult-migemo--status-marker`
   (`\u200b`) を 1 文字だけ埋め込む。状態が変わっても長さは一定。
+  プロンプトは `(concat マーカー " " 本体 ": ")` となり、マーカーは先頭に置かれる
+  （表示は `[MIGEMO] Search: `）。
 - `minibuffer-setup-hook`（深さ 100）で `consult-migemo--setup-prompt` が
   マーカーを探し、その 1 文字を覆う overlay を作って `display` に
   状態文字列を表示する。overlay が無ければゼロ幅なので無害。深さ 100 は
@@ -186,7 +198,7 @@ Emacs は minibuffer をセットアップした時点のプロンプト幅を�
 - キー表記は `consult-migemo--toggle-key` が
   `consult-migemo-keymap` → `vertico-map` → `minibuffer-local-map` →
   global map の順に `where-is-internal` で探す。束縛が無ければ
-  `[Migemo is off]`（キーを約束しない）。
+  `%s` に `M-x consult-migemo-toggle` を代入する（キーを約束しない）。
 ### 自動モード（全 Consult minibuffer、ユーザー設定不要）
 
 `consult-ripgrep` のプロンプトは consult 自身が
@@ -198,18 +210,30 @@ Emacs は minibuffer をセットアップした時点のプロンプト幅を�
 そこで `consult-migemo--setup-prompt` は次の順で判定する:
 
 1. プロンプトにマーカーがあれば、その 1 文字を overlay で置換（inline）。
-   `Search [Migemo is on]: `
+   マーカーはプロンプト先頭にあるので、表示は `[MIGEMO] Search: `。
 2. 無ければ、現在の minibuffer が Consult のものか
    （`consult-migemo--consult-minibuffer-p`）を見る。`consult--read` と
    `consult--prompt` はセットアップ時に
    `minibuffer-default-add-function` を buffer-local にするので、深さ 100 の
    フックからはこのローカル束縛の有無で判定できる。Consult なら
-   `(minibuffer-prompt-end)` に**空の overlay** を作り `after-string` で
-   状態を後置する。`Ripgrep (Project foo): [Migemo is on] `
-   `minibuffer-message` と同じ手法（zero-width overlay + `after-string`
-   + `priority`）。バッファは一切変更しない。
+   `(point-min)` に**空の overlay** を作り `before-string` でインジケータを
+   前置する。`[MIGEMO] Ripgrep (Project foo): `
+   Vertico の候補数表示（`vertico--count-ov`）と同じ手法（point-min の
+   zero-width overlay + `before-string` + `priority`）。バッファは一切
+   変更しないので `minibuffer-prompt-end` も不変。実装上の要点:
+   - 同一位置の before-string は **priority 昇順**で表示される（Emacs の
+     表示エンジンの仕様）。priority 1000 なら Vertico の候補数
+     （priority 1、`1/42   `）の直後かつプロンプトの直前に出る:
+     `1/42   [MIGEMO] Ripgrep: `。候補数の固定幅フィールドは崩れない。
+   - overlay 文字列は下のバッファテキストの face を継承する。point-min の
+     下はプロンプトなので `minibuffer-prompt` face で表示され、face の指定は
+     不要。
+   - minibuffer の point-min には以降テキストが挿入されない（プロンプトは
+     read-only、入力は `minibuffer-prompt-end` 以降）ので、overlay は
+     ずれない。0.2.x の後置 overlay は `(end end ... t t)` だったため、
+     入力が挿入されると表示位置が入力の後ろへ流れていた。
 3. Consult でなくても、互換用に `:keymap` に `consult-migemo-keymap` を
-   設定していれば（`consult-migemo--opted-in-p`）同じ後置表示を行う。
+   設定していれば（`consult-migemo--opted-in-p`）同じ前置表示を行う。
 4. どちらでもなければ何もしない。
 
 インジケータを表示するときは `consult-migemo-keymap` を現在のローカルマップの
@@ -217,7 +241,8 @@ Emacs は minibuffer をセットアップした時点のプロンプト幅を�
 既存のローカルマップが優先されるのでユーザー束縛は壊さない。これにより
 `consult-ripgrep` / `consult-fd` や自作ラッパーは**設定なしで**状態表示と
 `M-m` を得て、ディレクトリ文脈も保たれる。`consult-migemo-prompt` を使った
-コマンドは従来通り inline 表示になる。
+コマンドはマーカー覆盖の inline 表示になり、見た目は自動表示と同じ
+（`[MIGEMO] Search: `）になる。
 
 ## 7. カバレッジと非対応
 
@@ -267,6 +292,10 @@ builder の closure は入力変化ごとに後から非同期に呼ばれるた
   キャッシュ、dispatcher の nil / `orderless-regexp`、ASCII 入力の
   byte-identical、highlighter が展開後 regexp 由来であること、
   `\s-` 正規化の型ゲート、辞書解決、可用性チェックと警告 1 回。
+  インジケータは、既定文字列、`%s` への束縛の代入（束縛無しなら `M-x`）、
+  絵文字・空文字列・`%%` のカスタマイズ、マーカーがプロンプト先頭に置かれる
+  こと、prefix overlay が point-min に空で作られ before-string で表示され
+  トグルで文字列だけが書き換わり point-min に固定されることを検証する。
 - 統合（実 cmigemo + `rg`、`skip-unless` でゲート）: 可用性、
   `consult-migemo--pattern`、`pcre` pipeline（`漢字`/`かんじ`/`カンジ`
   一致、`kanji`/`日本` 不一致）、複数語 lookahead。
@@ -292,6 +321,9 @@ emacs -Q --batch -L . \
 - [ ] `consult-find` は非対応（migemo 無効のまま）。
 - [ ] `embark-export` 後も dispatcher が効く。
 - [ ] `consult-migemo-verify-setup` が実行ファイル・辞書・seam を報告する。
-- [ ] プロンプトが `Search [Migemo is on]: ` と表示され、minibuffer 内で
+- [ ] `consult-ripgrep` でプロンプトが `[MIGEMO] Ripgrep (Project foo): `
+      と表示され（Vertico 併用時は候補数 `1/42   ` の直後）、minibuffer 内で
       `M-m` を押すと `[M-m for migemo]` に**その場で**変わり、
       `text-read-only` が出ないこと。
+- [ ] `(setq consult-migemo-indicator-on "🔍")` などのカスタマイズが
+      反映されること（`consult-migemo-verify-setup` の indicator 行でも確認可）。

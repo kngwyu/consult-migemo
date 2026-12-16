@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Yuji Kanagawa
 
 ;; Author: Yuji Kanagawa <yuji.kngw.80s.revive@gmail.com>
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; Package-Requires: ((emacs "28.1") (consult "1.8") (migemo "1.9"))
 ;; Keywords: matching, convenience, i18n
 
@@ -54,20 +54,26 @@
 ;;   (consult-migemo-mode 1)
 ;;
 ;; In Consult minibuffers the mode automatically provides `M-m' for
-;; `consult-migemo-toggle' and shows the migemo state after the prompt,
-;; e.g. "Ripgrep (Project foo): [Migemo is on]".  This covers every
+;; `consult-migemo-toggle' and shows the migemo state before the
+;; prompt, e.g. "[MIGEMO] Ripgrep (Project foo): ".  This covers every
 ;; Consult command, including user-defined wrappers that call
 ;; `consult--read' underneath, so no per-command `consult-customize'
 ;; calls are required.  `consult-migemo-keymap' is still available for
 ;; manual splicing or overriding.
 ;;
-;; Prompts can show the state inline via `consult-migemo-prompt':
+;; The indicator text is configurable through
+;; `consult-migemo-indicator-on' (default "[MIGEMO]") and
+;; `consult-migemo-indicator-off' (default "[%s for migemo]", where %s
+;; is the actual toggle key).  Any string works, including an emoji;
+;; an empty string hides the indicator.
+;;
+;; Prompts can embed the indicator explicitly via `consult-migemo-prompt':
 ;;
 ;;   (consult-customize consult-line
 ;;                      :prompt (consult-migemo-prompt "Search: "))
 ;;
-;; which renders "Search [Migemo is on]: " or
-;; "Search [M-m for migemo]: " (with the actual binding).
+;; which renders "[MIGEMO] Search: " or "[M-m for migemo] Search: "
+;; (with the actual binding).
 
 ;;; Code:
 
@@ -163,6 +169,25 @@ Cmigemo starts even without a dictionary and silently returns
 useless patterns, so an existing dictionary is part of the
 availability check."
   :type '(repeat file))
+
+(defcustom consult-migemo-indicator-on "[MIGEMO]"
+  "Indicator shown before the prompt while migemo expansion is on.
+
+Any string works, including an emoji such as \"🔍\".  An empty
+string hides the indicator; `M-m' remains available."
+  :type 'string)
+
+(defcustom consult-migemo-indicator-off "[%s for migemo]"
+  "Indicator shown before the prompt while migemo expansion is off.
+
+This is a `format' pattern: `%s' is replaced by the key sequence
+bound to `consult-migemo-toggle' (usually \"M-m\"), so the default
+reads \"[M-m for migemo]\".  Write `%%' for a literal percent sign.
+
+When the command is not bound to any key, `%s' is replaced by \"M-x
+consult-migemo-toggle\" instead, so the indicator never promises a
+key that does not work.  An empty string hides the indicator."
+  :type 'string)
 
 ;;;; Internal state
 
@@ -441,9 +466,8 @@ loaded.  Asynchronous commands pick up the change on the next input
 change, since their current candidates were already produced with
 the previous setting.
 
-If the prompt was built with `consult-migemo-prompt', the status
-text in it is rewritten in place, so the prompt never contradicts
-the state."
+The indicator shown before the prompt is updated in place, so the
+prompt never contradicts the state."
   (interactive)
   (setq consult-migemo-expand (not consult-migemo-expand))
   (when (fboundp 'vertico--exhibit)
@@ -472,17 +496,36 @@ global map.  Return nil when the command is not bound anywhere."
                       (key-description (if (consp key) (car key) key))))))
               maps)))
 
-(defun consult-migemo-status ()
-  "Return a short indicator of the current migemo state.
+(defun consult-migemo--indicator (on)
+  "Return the indicator for state ON.
 
-The result is \"[Migemo is on]\" when expansion is enabled, and
-\"[M-m for migemo]\" with the actual binding when it is disabled."
-  (if consult-migemo-expand
-      "[Migemo is on]"
-    (let ((key (consult-migemo--toggle-key)))
-      (if key
-          (format "[%s for migemo]" key)
-        "[Migemo is off]"))))
+`consult-migemo-indicator-on' when ON, otherwise
+`consult-migemo-indicator-off' with `%s' replaced by the key bound
+to `consult-migemo-toggle'.  Without any binding the command name is
+substituted instead, so the indicator never promises a key that
+does not work."
+  (if on
+      consult-migemo-indicator-on
+    (format consult-migemo-indicator-off
+            (or (consult-migemo--toggle-key) "M-x consult-migemo-toggle"))))
+
+(defun consult-migemo-status ()
+  "Return the indicator of the current migemo state.
+
+The result is `consult-migemo-indicator-on' (default \"[MIGEMO]\")
+when expansion is enabled, and `consult-migemo-indicator-off' with
+the actual binding (default \"[M-m for migemo]\") when it is disabled."
+  (consult-migemo--indicator consult-migemo-expand))
+
+(defun consult-migemo--indicator-string ()
+  "Return the current indicator followed by a space.
+
+An empty indicator yields an empty string, so no stray space is
+left before the prompt."
+  (let ((indicator (consult-migemo-status)))
+    (if (string-empty-p indicator)
+        indicator
+      (concat indicator " "))))
 
 (defconst consult-migemo--status-marker "\u200b"
   "Zero-width placeholder standing in for the status indicator.
@@ -492,7 +535,7 @@ without `consult-migemo-mode' still looks sane.")
 
 ;;;###autoload
 (defun consult-migemo-prompt (prompt)
-  "Return PROMPT annotated with the migemo state.
+  "Return PROMPT preceded by a placeholder for the migemo indicator.
 
 `consult-customize' stores `:prompt' values as forms and evaluates
 them again for every command invocation, so pass this as a call:
@@ -500,18 +543,21 @@ them again for every command invocation, so pass this as a call:
   (consult-customize consult-line
                      :prompt (consult-migemo-prompt \"Search: \"))
 
-The state itself is not written into the prompt text.  A zero-width
-placeholder is embedded there and `consult-migemo--setup-prompt'
-displays the status over it with an overlay, so the length of the
-prompt never depends on the state.  That matters: Emacs records the
-prompt width when the minibuffer is set up, and
-`minibuffer-prompt-end' keeps returning that position.  Growing or
-shrinking the prompt text desynchronises it, and the next insertion
-at `minibuffer-prompt-end' fails with `text-read-only'."
+This renders \"[MIGEMO] Search: \".
+
+The indicator itself is not written into the prompt text.  A
+zero-width placeholder is embedded at the beginning of the prompt
+and `consult-migemo--setup-prompt' displays the indicator over it
+with an overlay, so the length of the prompt never depends on the
+state.  That matters: Emacs records the prompt width when the
+minibuffer is set up, and `minibuffer-prompt-end' keeps returning that
+position.  Growing or shrinking the prompt text desynchronises it, and
+the next insertion at `minibuffer-prompt-end' fails with
+`text-read-only'."
   (let ((base (string-trim-right prompt)))
     (when (string-suffix-p ":" base)
       (setq base (string-trim-right (substring base 0 -1))))
-    (concat base " " consult-migemo--status-marker ": ")))
+    (concat consult-migemo--status-marker " " base ": ")))
 
 (defvar-local consult-migemo--status-overlay nil
   "Overlay displaying the migemo status in the current minibuffer.")
@@ -519,10 +565,9 @@ at `minibuffer-prompt-end' fails with `text-read-only'."
 (defun consult-migemo--install-status-overlay (end)
   "Cover the status marker with an overlay, searching up to END.
 
-This renders the status inline, before the trailing \": \" of the
-prompt, and is used when the prompt was built with
-`consult-migemo-prompt'.  Return the overlay, or nil when the marker
-is absent."
+This renders the indicator at the beginning of the prompt and is used
+when the prompt was built with `consult-migemo-prompt'.  Return the
+overlay, or nil when the marker is absent."
   (save-excursion
     (goto-char (point-min))
     (when (search-forward consult-migemo--status-marker end t)
@@ -530,20 +575,25 @@ is absent."
         (overlay-put overlay 'display (consult-migemo-status))
         (setq consult-migemo--status-overlay overlay)))))
 
-(defun consult-migemo--install-tail-overlay (end)
-  "Append the status indicator after the prompt ending at END.
+(defun consult-migemo--install-prefix-overlay ()
+  "Prefix the prompt in the current minibuffer with the indicator.
 
 Used for commands whose prompt is built by Consult itself, such as
-`consult-ripgrep', where the directory context must be preserved.
-The overlay is empty and zero-width, so the buffer is untouched; it
-follows the pattern of `minibuffer-message'."
-  (let* ((status (concat (consult-migemo-status) " "))
-         (overlay (make-overlay end end nil t t)))
-    ;; Keep the cursor out of the overlay string when the input is empty.
-    (put-text-property 0 1 'cursor t status)
-    (overlay-put overlay 'consult-migemo-tail t)
+`Ripgrep (Project foo): ', where the directory context must be
+preserved.  The overlay is empty and sits at `point-min', so the
+buffer text and `minibuffer-prompt-end' are untouched; the indicator
+is shown through `before-string', the mechanism Vertico uses for its
+candidate count.  Since overlay strings inherit the face of the text
+beneath them, the indicator takes the `minibuffer-prompt' face.
+
+Before-strings at the same position are displayed in order of
+increasing priority.  Priority 1000 puts the indicator after
+Vertico's count (priority 1) and directly before the prompt.
+Return the overlay."
+  (let ((overlay (make-overlay (point-min) (point-min))))
+    (overlay-put overlay 'consult-migemo-prefix t)
     (overlay-put overlay 'priority 1000)
-    (overlay-put overlay 'after-string status)
+    (overlay-put overlay 'before-string (consult-migemo--indicator-string))
     (setq consult-migemo--status-overlay overlay)))
 
 (defun consult-migemo--opted-in-p ()
@@ -582,40 +632,36 @@ overridden."
       (list (current-local-map) consult-migemo-keymap)))))
 
 (defun consult-migemo--setup-prompt ()
-  "Show the migemo status and toggle key in the current minibuffer.
+  "Show the migemo indicator and toggle key in the current minibuffer.
 
 Runs from `minibuffer-setup-hook', after Consult has set up the
-minibuffer.  The status is rendered inline when the prompt carries the
-marker from `consult-migemo-prompt'.  Otherwise it is appended after
-the prompt in any Consult minibuffer, including user wrappers around
-Consult commands.  Whenever an indicator is shown, `M-m' is made
-available via `consult-migemo-keymap', so users do not need to
-configure each command with `consult-customize'."
+minibuffer.  The indicator is rendered over the placeholder at the
+beginning of the prompt when it was built with `consult-migemo-prompt'.
+Otherwise it is prefixed to the prompt in any Consult minibuffer,
+including user wrappers around Consult commands.  Whenever an
+indicator is shown, `M-m' is made available via `consult-migemo-keymap',
+so users do not need to configure each command with `consult-customize'."
   (when (and (minibufferp) (not (overlayp consult-migemo--status-overlay)))
-    (let* ((end (minibuffer-prompt-end))
-           (inline (consult-migemo--install-status-overlay end))
-           (tail (and (not inline)
-                      (or (consult-migemo--consult-minibuffer-p)
-                          (consult-migemo--opted-in-p)))))
-      (when (or inline tail)
+    (let* ((inline (consult-migemo--install-status-overlay (minibuffer-prompt-end)))
+           (prefix (and (not inline)
+                        (or (consult-migemo--consult-minibuffer-p)
+                            (consult-migemo--opted-in-p)))))
+      (when (or inline prefix)
         (consult-migemo--install-keymap))
-      (or inline
-          (when tail
-            (consult-migemo--install-tail-overlay end))
-          nil))))
+      (when prefix
+        (consult-migemo--install-prefix-overlay)))))
 
 (defun consult-migemo--refresh-prompt ()
-  "Update the migemo status shown in the current minibuffer prompt.
+  "Update the migemo indicator shown in the current minibuffer.
 
 Only the overlay is touched, never the buffer text, so
 `minibuffer-prompt-end' stays valid."
   (when (overlayp consult-migemo--status-overlay)
-    (if (overlay-get consult-migemo--status-overlay 'consult-migemo-tail)
-        (let ((status (concat (consult-migemo-status) " ")))
-          (put-text-property 0 1 'cursor t status)
-          (overlay-put consult-migemo--status-overlay 'after-string status))
-      (overlay-put consult-migemo--status-overlay 'display
-                   (consult-migemo-status))))
+    (if (overlay-get consult-migemo--status-overlay 'consult-migemo-prefix)
+        (overlay-put consult-migemo--status-overlay
+                      'before-string (consult-migemo--indicator-string))
+      (overlay-put consult-migemo--status-overlay
+                   'display (consult-migemo-status))))
   (consult-migemo--setup-prompt))
 
 ;;;###autoload
@@ -642,8 +688,10 @@ Only the overlay is touched, never the buffer text, so
                         (if consult-migemo-expand-ascii "on" "off")))
         (insert (format "toggle key:            %s\n"
                         (or (consult-migemo--toggle-key) "unbound")))
-        (insert (format "prompt indicator:      %s\n"
-                        (consult-migemo-status)))
+        (insert (format "indicator (on):        %s\n"
+                        (consult-migemo--indicator t)))
+        (insert (format "indicator (off):       %s\n"
+                        (consult-migemo--indicator nil)))
         (insert "\n")
         (insert (format "cmigemo executable:    %s\n"
                         (or (and (boundp 'migemo-command)

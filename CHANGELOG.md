@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.3.0
+
+- Show the status indicator **before** the minibuffer prompt instead of
+  after it, e.g. `[MIGEMO] Ripgrep (Project foo): ` for every Consult
+  command and `[MIGEMO] Search: ` for prompts built with
+  `consult-migemo-prompt`.  The indicator is now drawn by an empty
+  overlay at the start of the minibuffer (`before-string`, the same
+  technique Vertico uses for its candidate count), so the prompt text
+  and `minibuffer-prompt-end` stay untouched, the indicator no longer
+  drifts behind the input as you type, and it is rendered in the
+  `minibuffer-prompt` face.  With Vertico, it appears right after the
+  candidate count and directly before the prompt.
+- Make the indicator configurable.  New options
+  `consult-migemo-indicator-on` (default `[MIGEMO]`) and
+  `consult-migemo-indicator-off` (default `[%s for migemo]`, a `format`
+  pattern where `%s` is replaced with the key bound to
+  `consult-migemo-toggle`, or `M-x consult-migemo-toggle` when it is
+  unbound) accept any string, including emoji or shorter notation; an
+  empty string hides the indicator.
+- `consult-migemo-verify-setup` now reports both configured indicators.
+
 ## 0.2.0
 
 - Make `consult-migemo-mode` self-configuring for Consult minibuffers.

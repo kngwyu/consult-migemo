@@ -268,7 +268,7 @@ nothing."
 (ert-deftest consult-migemo-test-status-on ()
   "The indicator reports the enabled state."
   (let ((consult-migemo-expand t))
-    (should (equal (consult-migemo-status) "[Migemo is on]"))))
+    (should (equal (consult-migemo-status) "[MIGEMO]"))))
 
 (ert-deftest consult-migemo-test-status-off-with-key ()
   "The disabled state advertises the actual binding."
@@ -278,20 +278,45 @@ nothing."
       (should (equal (consult-migemo-status) "[M-m for migemo]")))))
 
 (ert-deftest consult-migemo-test-status-off-without-key ()
-  "Without a binding the indicator does not promise a key."
+  "Without a binding the indicator does not promise a key.
+It names the command instead, which always works."
   (let ((consult-migemo-expand nil))
     (cl-letf (((symbol-function 'consult-migemo--toggle-key) #'ignore))
-      (should (equal (consult-migemo-status) "[Migemo is off]")))))
+      (should (equal (consult-migemo-status)
+                     "[M-x consult-migemo-toggle for migemo]")))))
+
+(ert-deftest consult-migemo-test-indicator-configurable ()
+  "Both indicator texts are options: shorter notation or emoji."
+  ;; Emoji and a different off pattern, with the key substituted.
+  (let ((consult-migemo-indicator-on "🔍")
+        (consult-migemo-indicator-off "[migemo %s]"))
+    (should (equal (let ((consult-migemo-expand t)) (consult-migemo-status))
+                   "🔍"))
+    (cl-letf (((symbol-function 'consult-migemo--toggle-key)
+               (lambda () "M-s m")))
+      (should (equal (let ((consult-migemo-expand nil)) (consult-migemo-status))
+                     "[migemo M-s m]"))))
+  ;; The off pattern may ignore the key, and a literal % is written %%."
+  (let ((consult-migemo-indicator-off "[MIGEMO off] 100%%"))
+    (let ((consult-migemo-expand nil))
+      (should (equal (consult-migemo-status) "[MIGEMO off] 100%"))))
+  ;; Empty indicators hide the state.
+  (let ((consult-migemo-indicator-on "")
+        (consult-migemo-indicator-off ""))
+    (should (equal (let ((consult-migemo-expand t)) (consult-migemo-status)) ""))
+    (should (equal (let ((consult-migemo-expand nil)) (consult-migemo-status)) ""))))
 
 (ert-deftest consult-migemo-test-toggle-key ()
   "The key is taken from `consult-migemo-keymap'."
   (should (equal (consult-migemo--toggle-key) "M-m")))
 
 (ert-deftest consult-migemo-test-prompt ()
-  "`consult-migemo-prompt' embeds the marker, not the status text."
+  "`consult-migemo-prompt' embeds the marker, not the indicator text.
+The marker is the first character, so the indicator is shown
+before the prompt."
   (let ((consult-migemo-expand t))
     (should (equal (consult-migemo-prompt "Search: ")
-                   (concat "Search " consult-migemo--status-marker ": ")))
+                   (concat consult-migemo--status-marker " Search: ")))
     (should (equal (consult-migemo-prompt "Search:") (consult-migemo-prompt "Search: ")))
     (should (equal (consult-migemo-prompt "Search") (consult-migemo-prompt "Search: ")))))
 
@@ -323,7 +348,9 @@ later insertions fail with `text-read-only'."
                      (consult-migemo-prompt "Search: "))))))
 
 (ert-deftest consult-migemo-test-status-overlay ()
-  "The status is rendered over the marker and updated in place."
+  "The indicator is rendered over the marker and updated in place.
+The marker is the first character, so the display text precedes
+the prompt."
   (with-temp-buffer
     (insert (consult-migemo-prompt "Search: "))
     (add-text-properties (point-min) (point-max) minibuffer-prompt-properties)
@@ -331,7 +358,9 @@ later insertions fail with `text-read-only'."
            (consult-migemo-expand t)
            (overlay (consult-migemo--install-status-overlay (point-max))))
       (should (overlayp overlay))
-      (should (equal (overlay-get overlay 'display) "[Migemo is on]"))
+      (should (= (overlay-start overlay) (point-min)))
+      (should (= (overlay-end overlay) (1+ (point-min))))
+      (should (equal (overlay-get overlay 'display) "[MIGEMO]"))
       (should (equal (buffer-string) text))
       ;; toggling only changes the overlay, never the buffer
       (let ((consult-migemo-expand nil))
@@ -342,27 +371,47 @@ later insertions fail with `text-read-only'."
       (should (equal (buffer-string) text))
       (should (= (buffer-size) (length text))))))
 
-(ert-deftest consult-migemo-test-tail-overlay ()
-  "Commands that only splice the keymap get an appended indicator."
+(ert-deftest consult-migemo-test-prefix-overlay ()
+  "Consult minibuffers get the indicator prefixed to the prompt.
+The overlay is empty and sits at `point-min', so the buffer text
+and `minibuffer-prompt-end' are untouched; `before-string' displays
+the indicator ahead of the prompt."
   (with-temp-buffer
     (insert "Ripgrep (Project foo): ")
     (add-text-properties (point-min) (point-max) minibuffer-prompt-properties)
     (let* ((text (buffer-string))
            (consult-migemo-expand t)
-           (overlay (consult-migemo--install-tail-overlay (point-max))))
+           (overlay (consult-migemo--install-prefix-overlay)))
       (should (overlayp overlay))
-      (should (= (overlay-start overlay) (point-max)))
-      (should (= (overlay-end overlay) (point-max)))
-      (should (equal (overlay-get overlay 'after-string) "[Migemo is on] "))
-      (should (overlay-get overlay 'consult-migemo-tail))
+      (should (= (overlay-start overlay) (point-min)))
+      (should (= (overlay-end overlay) (point-min)))
+      (should (equal (overlay-get overlay 'before-string) "[MIGEMO] "))
+      (should-not (overlay-get overlay 'after-string))
+      (should (overlay-get overlay 'consult-migemo-prefix))
       (should (equal (buffer-string) text))
       ;; toggle updates only the overlay string
       (let ((consult-migemo-expand nil))
         (cl-letf (((symbol-function 'consult-migemo--toggle-key)
                    (lambda () "M-m")))
           (consult-migemo--refresh-prompt)))
-      (should (equal (overlay-get overlay 'after-string) "[M-m for migemo] "))
-      (should (equal (buffer-string) text)))))
+      (should (equal (overlay-get overlay 'before-string) "[M-m for migemo] "))
+      (should (equal (buffer-string) text))
+      ;; Text inserted before the prompt must not split the indicator
+      ;; from `point-min'.
+      (let ((inhibit-read-only t))
+        (goto-char (point-min))
+        (insert "[depth] "))
+      (should (= (overlay-start overlay) (point-min)))
+      (should (= (overlay-end overlay) (point-min))))))
+
+(ert-deftest consult-migemo-test-prefix-overlay-empty-indicator ()
+  "An empty indicator leaves no stray space before the prompt."
+  (with-temp-buffer
+    (insert "Search: ")
+    (let* ((consult-migemo-indicator-on "")
+           (consult-migemo-expand t)
+           (overlay (consult-migemo--install-prefix-overlay)))
+      (should (equal (overlay-get overlay 'before-string) "")))))
 
 (ert-deftest consult-migemo-test-opted-in-p ()
   "The command opts in by customizing `:keymap' with our keymap."
@@ -411,24 +460,30 @@ minibuffers, so they are covered by the same detection."
                 ((symbol-function 'consult-migemo--opted-in-p) #'ignore))
         (consult-migemo--setup-prompt))
       (should (overlayp consult-migemo--status-overlay))
-      (should (overlay-get consult-migemo--status-overlay 'consult-migemo-tail))
-      (should (equal (overlay-get consult-migemo--status-overlay 'after-string)
-                     "[Migemo is on] "))
+      (should (= (overlay-start consult-migemo--status-overlay) (point-min)))
+      (should (overlay-get consult-migemo--status-overlay 'consult-migemo-prefix))
+      (should (equal (overlay-get consult-migemo--status-overlay 'before-string)
+                     "[MIGEMO] "))
       (should (eq (lookup-key (current-local-map) (kbd "M-m"))
                   #'consult-migemo-toggle)))))
 
 (ert-deftest consult-migemo-test-prompt-precedence ()
-  "The inline marker wins over the appended indicator."
+  "The inline marker wins over the prefixed indicator.
+Both render the indicator before the prompt, so a command that
+uses `consult-migemo-prompt' looks the same as the automatic one."
   (with-temp-buffer
     (insert (consult-migemo-prompt "Search: "))
-    (let ((consult-migemo--status-overlay nil))
-      (cl-letf (((symbol-function 'consult-migemo--opted-in-p) (lambda () t)))
-        ;; emulate the dispatch inside `consult-migemo--setup-prompt'
-        (let ((end (point-max)))
-          (should (consult-migemo--install-status-overlay end))
-          (should (overlay-get consult-migemo--status-overlay 'display))
-          (should-not (overlay-get consult-migemo--status-overlay
-                                   'consult-migemo-tail)))))))
+    (setq-local minibuffer-default-add-function #'ignore)
+    (let ((consult-migemo--status-overlay nil)
+          (consult-migemo--keymap-installed nil)
+          (consult-migemo-expand t))
+      (cl-letf (((symbol-function 'minibufferp) (lambda (&optional _) t))
+                ((symbol-function 'minibuffer-prompt-end) (lambda () (point-max))))
+        (consult-migemo--setup-prompt))
+      (should (equal (overlay-get consult-migemo--status-overlay 'display)
+                     "[MIGEMO]"))
+      (should-not (overlay-get consult-migemo--status-overlay
+                               'consult-migemo-prefix)))))
 
 (ert-deftest consult-migemo-test-status-overlay-absent ()
   "A prompt without a marker gets no overlay."
