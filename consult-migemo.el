@@ -53,13 +53,15 @@
 ;;   (require 'consult-migemo)
 ;;   (consult-migemo-mode 1)
 ;;
-;; In Consult minibuffers the mode automatically provides `M-m' for
+;; In Consult minibuffers the mode automatically provides a key (by
+;; default `M-m', see `consult-migemo-toggle-key') for
 ;; `consult-migemo-toggle' and shows the migemo state before the
 ;; prompt, e.g. "[MIGEMO] Ripgrep (Project foo): ".  This covers every
 ;; Consult command, including user-defined wrappers that call
 ;; `consult--read' underneath, so no per-command `consult-customize'
 ;; calls are required.  `consult-migemo-keymap' is still available for
-;; manual splicing or overriding.
+;; manual splicing or overriding; bindings in the command's own local
+;; map take precedence over it.
 ;;
 ;; The indicator text is configurable through
 ;; `consult-migemo-indicator-on' (default "[MIGEMO]") and
@@ -174,20 +176,47 @@ availability check."
   "Indicator shown before the prompt while migemo expansion is on.
 
 Any string works, including an emoji such as \"🔍\".  An empty
-string hides the indicator; `M-m' remains available."
+string hides the indicator; `consult-migemo-toggle' remains available."
   :type 'string)
 
 (defcustom consult-migemo-indicator-off "[%s for migemo]"
   "Indicator shown before the prompt while migemo expansion is off.
 
 This is a `format' pattern: `%s' is replaced by the key sequence
-bound to `consult-migemo-toggle' (usually \"M-m\"), so the default
-reads \"[M-m for migemo]\".  Write `%%' for a literal percent sign.
+bound to `consult-migemo-toggle' (normally the value of
+`consult-migemo-toggle-key'), so the default reads \"[M-m for
+migemo]\".  Write `%%' for a literal percent sign.
 
 When the command is not bound to any key, `%s' is replaced by \"M-x
 consult-migemo-toggle\" instead, so the indicator never promises a
 key that does not work.  An empty string hides the indicator."
   :type 'string)
+
+(defvar consult-migemo-toggle-key)
+
+(defun consult-migemo--make-keymap ()
+  "Create the minibuffer keymap binding `consult-migemo-toggle-key'."
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd consult-migemo-toggle-key)
+      #'consult-migemo-toggle)
+    map))
+
+(defun consult-migemo--set-toggle-key (symbol value)
+  "Set SYMBOL to VALUE and rebuild `consult-migemo-keymap'."
+  (set-default symbol value)
+  (when (boundp 'consult-migemo-keymap)
+    (setq consult-migemo-keymap (consult-migemo--make-keymap))))
+
+(defcustom consult-migemo-toggle-key "M-m"
+  "Key sequence that runs `consult-migemo-toggle' in Consult minibuffers.
+
+The value is a key description string accepted by `kbd', such as
+\"M-m\" or \"C-c m\".  Changing this option through Customize or
+`setopt' rebuilds `consult-migemo-keymap'.  A binding in the
+minibuffer's own local map takes precedence over this key, just as
+with any other key in `consult-migemo-keymap'."
+  :type 'string
+  :set #'consult-migemo--set-toggle-key)
 
 ;;;; Internal state
 
@@ -433,16 +462,14 @@ Expansion of ASCII input is controlled by
 ;;;; Interactive commands
 
 ;;;###autoload
-(defvar consult-migemo-keymap
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "M-m") #'consult-migemo-toggle)
-    map)
+(defvar consult-migemo-keymap (consult-migemo--make-keymap)
   "Keymap holding the `consult-migemo' minibuffer bindings.
 
-`consult-migemo-mode' installs this keymap in every Consult minibuffer
-automatically, without overriding user bindings.  The variable remains
-available for explicit splicing via `consult-customize' or for use
-outside a Consult command.
+`consult-migemo-keymap' binds `consult-migemo-toggle-key' (default
+`M-m') to `consult-migemo-toggle'.  `consult-migemo-mode' installs
+this keymap in every Consult minibuffer automatically, without
+overriding user bindings.  The variable remains available for explicit
+splicing via `consult-customize' or for use outside a Consult command.
 
 The value is a plain sparse keymap: `consult--setup-keymap' composes
 the command `:keymap' with the minibuffer maps, and the global map is
@@ -481,20 +508,40 @@ prompt never contradicts the state."
 (defun consult-migemo--toggle-key ()
   "Return a description of the key that runs `consult-migemo-toggle'.
 
-Searched in `consult-migemo-keymap' first (the keymap users splice
-into commands), then `vertico-map', `minibuffer-local-map' and the
-global map.  Return nil when the command is not bound anywhere."
-  (let ((maps (list consult-migemo-keymap
-                    (bound-and-true-p vertico-map)
-                    minibuffer-local-map
-                    (current-global-map))))
-    (seq-some (lambda (map)
-                (when (keymapp map)
-                  ;; FIRSTONLY returns one key sequence (vector or string).
-                  (let ((key (where-is-internal #'consult-migemo-toggle map t)))
-                    (when key
-                      (key-description (if (consp key) (car key) key))))))
-              maps)))
+In a minibuffer the current local map is searched first, so a user
+binding takes precedence over `consult-migemo-keymap'.  A fallback
+key from `consult-migemo-keymap', `vertico-map',
+`minibuffer-local-map' or the global map is ignored when the current
+local map shadows it with a different command.  Return nil when the
+command is not bound to any key."
+  (let ((local (and (minibufferp) (current-local-map)))
+        found)
+    ;; Prefer the command's own local map in a minibuffer.
+    (when (keymapp local)
+      (let ((key (where-is-internal #'consult-migemo-toggle local t)))
+        (when key
+          (setq found (key-description key)))))
+    ;; Otherwise fall back to the standard maps.
+    (unless found
+      (let ((maps (list consult-migemo-keymap
+                        (bound-and-true-p vertico-map)
+                        minibuffer-local-map
+                        (current-global-map))))
+        (while (and maps (not found))
+          (let ((map (car maps)))
+            (when (keymapp map)
+              ;; FIRSTONLY returns one key sequence (vector or string).
+              (let ((key (where-is-internal #'consult-migemo-toggle map t)))
+                (when key
+                  (let ((shadow (and (minibufferp)
+                                     (keymapp local)
+                                     (lookup-key local key))))
+                    (when (or (not (minibufferp))
+                              (eq shadow #'consult-migemo-toggle)
+                              (null shadow))
+                      (setq found (key-description key))))))))
+          (setq maps (cdr maps)))))
+    found))
 
 (defun consult-migemo--indicator (on)
   "Return the indicator for state ON.

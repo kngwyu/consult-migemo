@@ -137,12 +137,15 @@ ASCII 側だけ下限を 2 にしている。`consult-migemo-expand-ascii` を n
   - 非同期: 既に走った `rg` の結果は変わらないので、次の入力変化で反映。
     フィードバックは `minibuffer-message`。静的なプロンプト文字列に状態を
     埋め込まない（デフォルト on にした瞬間に嘘になる）。
-- `consult-migemo-keymap` は `M-m` を `consult-migemo-toggle` に束縛する
-  **変数**。`consult-migemo-mode` が Consult minibuffer のローカルマップに
-  自動で合成するため、ユーザー側でコマンドごとに `consult-customize
-  :keymap` する必要はない。既存のローカルマップ（ユーザー束縛や Consult の
-  narrowing/preview マップ）を優先する composed keymap にするので、`M-m`
-  を上書きしない。`consult-migemo-keymap` を直接 splice する使い方も残る。
+- `consult-migemo-keymap` は `consult-migemo-toggle-key`（デフォルト
+  `M-m`）を `consult-migemo-toggle` に束縛する **変数**。オプションを
+  Customize / `setopt` で変更すると setter (`consult-migemo--set-toggle-key`)
+  がキーマップを作り直す。`consult-migemo-mode` が Consult minibuffer の
+  ローカルマップに自動で合成するため、ユーザー側でコマンドごとに
+  `consult-customize :keymap` する必要はない。既存のローカルマップ
+  （ユーザー束縛や Consult の narrowing/preview マップ）を優先する composed
+  keymap にするので、ユーザー束縛を上書きしない。
+  `consult-migemo-keymap` を直接 splice する使い方も残る。
 - `consult-migemo-mode` (`:global t`): 両アダプタの導入/撤去。
   compiler は導入前の `consult--regexp-compiler` を保存し、撤去時に
   自分が入っている場合のみ復元する。Consult のプロンプト表示とキーマップも
@@ -159,6 +162,8 @@ ASCII 側だけ下限を 2 にしている。`consult-migemo-expand-ascii` を n
 
 - `consult-migemo-indicator-on`（デフォルト `[MIGEMO]`）: 有効時。絵文字（`"🔍"`）
   など任意の文字列。空文字列なら表示しない。
+- `consult-migemo-toggle-key`（デフォルト `M-m`）: トグルキー。`kbd` が
+  受け付ける文字列。変更すると `consult-migemo-keymap` が作り直される。
 - `consult-migemo-indicator-off`（デフォルト `[%s for migemo]`）: 無効時。
   `format` パターンで、`%s` に `consult-migemo-toggle` の実際の束縛が入る。
   束縛がどこにも無いときは `%s` に `M-x consult-migemo-toggle` が入る
@@ -195,9 +200,13 @@ Emacs は minibuffer をセットアップした時点のプロンプト幅を�
 - `consult-migemo-toggle` は overlay の `display` を差し替えるだけ。
   バッファテキストには一切触れない（read-only も
   `minibuffer-prompt-end` も無傷）。
-- キー表記は `consult-migemo--toggle-key` が
-  `consult-migemo-keymap` → `vertico-map` → `minibuffer-local-map` →
-  global map の順に `where-is-internal` で探す。束縛が無ければ
+- キー表記は `consult-migemo--toggle-key` が調べる。minibuffer では
+  現在のローカルマップを最優先で `where-is-internal` に掛けるため、
+  ユーザーが `consult-customize :keymap` 等で付けた束縛が反映される。
+  ローカルマップに無ければ `consult-migemo-keymap` → `vertico-map` →
+  `minibuffer-local-map` → global map の順に探すが、ローカルマップが
+  同じキーを別コマンドに束縛して上書きしている場合は採用しない
+  （`%s` に効かないキーを表示しない）。どこにも実効的な束縛が無ければ
   `%s` に `M-x consult-migemo-toggle` を代入する（キーを約束しない）。
 ### 自動モード（全 Consult minibuffer、ユーザー設定不要）
 
@@ -240,7 +249,8 @@ Emacs は minibuffer をセットアップした時点のプロンプト幅を�
 後ろに composed keymap として合成する（`consult-migemo--install-keymap`）。
 既存のローカルマップが優先されるのでユーザー束縛は壊さない。これにより
 `consult-ripgrep` / `consult-fd` や自作ラッパーは**設定なしで**状態表示と
-`M-m` を得て、ディレクトリ文脈も保たれる。`consult-migemo-prompt` を使った
+トグルキー（デフォルト `M-m`）を得て、ディレクトリ文脈も保たれる。
+`consult-migemo-prompt` を使った
 コマンドはマーカー覆盖の inline 表示になり、見た目は自動表示と同じ
 （`[MIGEMO] Search: `）になる。
 

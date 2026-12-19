@@ -310,6 +310,38 @@ It names the command instead, which always works."
   "The key is taken from `consult-migemo-keymap'."
   (should (equal (consult-migemo--toggle-key) "M-m")))
 
+(ert-deftest consult-migemo-test-toggle-key-option ()
+  "Changing `consult-migemo-toggle-key' rebuilds the keymap."
+  (unwind-protect
+      (progn
+        (customize-set-variable 'consult-migemo-toggle-key "C-c m")
+        (should (eq (lookup-key consult-migemo-keymap (kbd "C-c m"))
+                    #'consult-migemo-toggle))
+        (should-not (lookup-key consult-migemo-keymap (kbd "M-m")))
+        (should (equal (consult-migemo--toggle-key) "C-c m")))
+    (customize-set-variable 'consult-migemo-toggle-key "M-m")))
+
+(ert-deftest consult-migemo-test-toggle-key-local-map ()
+  "A binding in the minibuffer local map takes precedence."
+  (with-temp-buffer
+    (let ((map (make-sparse-keymap)))
+      (define-key map (kbd "C-c m") #'consult-migemo-toggle)
+      (use-local-map map)
+      (cl-letf (((symbol-function 'minibufferp) (lambda (&optional _) t)))
+        (should (equal (consult-migemo--toggle-key) "C-c m"))))))
+
+(ert-deftest consult-migemo-test-toggle-key-shadowed ()
+  "A local binding that shadows the default key is not advertised."
+  (with-temp-buffer
+    (let ((map (make-sparse-keymap)))
+      (define-key map (kbd "M-m") #'ignore)
+      (use-local-map map)
+      (let ((minibuffer-local-map (make-sparse-keymap)))
+        (cl-letf (((symbol-function 'minibufferp) (lambda (&optional _) t))
+                  ((symbol-function 'current-global-map)
+                   (lambda () (make-sparse-keymap))))
+          (should-not (consult-migemo--toggle-key)))))))
+
 (ert-deftest consult-migemo-test-prompt ()
   "`consult-migemo-prompt' embeds the marker, not the indicator text.
 The marker is the first character, so the indicator is shown

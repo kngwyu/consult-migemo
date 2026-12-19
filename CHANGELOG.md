@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## 0.3.0
 
+- Make the minibuffer toggle key configurable with the new option
+  `consult-migemo-toggle-key` (default `"M-m"`).  Changing it through
+  Customize or `setopt` rebuilds `consult-migemo-keymap`.
+  `consult-migemo--toggle-key` now prefers the current minibuffer's
+  local map and ignores bindings shadowed by a different command, so
+  the off indicator reflects the key that will actually run
+  `consult-migemo-toggle`.
 - Show the status indicator **before** the minibuffer prompt instead of
   after it, e.g. `[MIGEMO] Ripgrep (Project foo): ` for every Consult
   command and `[MIGEMO] Search: ` for prompts built with
