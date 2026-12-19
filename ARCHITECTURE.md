@@ -81,14 +81,17 @@ $ printf '漢字\n' | cmigemo -q --emacs -d /usr/share/cmigemo/utf-8/migemo-dict
 漢\s-*字
 ```
 
-`consult--convert-regexp` は `\(?:` `\|` `\_<` などは変換するが、
-`\s-`（syntax class）は変換せずそのまま通す。PCRE では
+`consult--convert-regexp` は `\(?:` `\|` `\_<` などは変換する。
+`\s-`（syntax class）の扱いは Consult のバージョンで異なり、古い Consult は
+そのまま通し、新しい Consult は `[ \n\t\r]` に変換する。古い側では
 `\s-*` = 「空白 + 0 個以上のハイフン」なので `漢 字` には当たるが
-`漢字` には当たらない。そこで変換後に `\s-` → `\s` を後処理する
-（`漢\s-*字` → `漢\s*字`。検証済み: `rg -P` で `漢字`, `漢 字`,
-`漢　字` に一致）。
+`漢字` には当たらない。そこで `consult--convert-regexp` に渡す **前** に
+`\s-` → `\s` へ正規化する（`漢\s-*字` → `漢\s*字`。検証済み: `rg -P` で
+`漢字`, `漢 字`, `漢　字` に一致）。前処理にすることで、どちらの Consult でも
+同じ `\s` 出力になる（古い実装はそのまま通し、新しい実装も後続が `*` なので
+syntax class として解釈しない）。
 
-この後処理は **`pcre` と `extended` のみ**に適用する。`emacs` 構文では
+この正規化は **`pcre` と `extended` のみ**に適用する。`emacs` 構文では
 `\s-` は正しい構文（`\s` 単独は不正）なので、触ると
 `consult-line-multi` が壊れる。この型ゲートは load-bearing。
 
@@ -170,8 +173,9 @@ ASCII 側だけ下限を 2 にしている。`consult-migemo-expand-ascii` を n
   （キーを約束しない、という従来の原則を保つ）。
 
 `consult-customize` の値は**フォームとして保存され、コマンド起動ごとに
-`eval` し直される**（`consult--customize-get`、Consult 3.10 以降は
-`consult--customize-args`）。したがって `:prompt` に
+`eval` し直される**（古い Consult は `consult--customize-get`、Consult 3.10
+以降は `consult--customize-args`。`consult-migemo--customize-get` が両方を
+吸収する）。したがって `:prompt` に
 関数呼び出しを書けば静的な文字列ではなく動的な値になる:
 
 ```elisp
@@ -322,7 +326,7 @@ emacs -Q --batch -L . \
 ```
 
 CI（`.github/workflows/ci.yml`）では Ubuntu 上で `cmigemo` と `ripgrep` を
-インストールし、Emacs 28.1 / 29.4 / 30.1 のマトリクスで、MELPA と ELPA から
+インストールし、Emacs 29.4 / 30.1 のマトリクスで、MELPA と ELPA から
 `consult`・`migemo`・`orderless` を入れて byte-compile と上記テストを実行する。
 
 ## 10. 手動チェックリスト

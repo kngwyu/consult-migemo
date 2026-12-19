@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## 0.3.0
 
+- Support both older Consult (1.8) and current MELPA Consult (3.10+).
+  `consult-migemo--convert-regexp` now normalizes cmigemo's `\s-`
+  before conversion, so the result is `\s` regardless of whether
+  Consult itself rewrites syntax classes.  `consult-migemo--opted-in-p`
+  falls back to `consult--customize-args` when `consult--customize-get`
+  is no longer provided.
+- Require Emacs 29.1 (previously 28.1), matching the minimum Emacs
+  version of current MELPA Consult.  CI now tests Emacs 29.4 and 30.1.
 - Make the minibuffer toggle key configurable with the new option
   `consult-migemo-toggle-key` (default `"M-m"`).  Changing it through
   Customize or `setopt` rebuilds `consult-migemo-keymap`.

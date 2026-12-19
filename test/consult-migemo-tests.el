@@ -376,7 +376,7 @@ later insertions fail with `text-read-only'."
                        :prompt (consult-migemo-prompt "Search: "))
     (let ((this-command 'consult-migemo-test-dummy-command)
           (consult-migemo-expand t))
-      (should (equal (plist-get (consult--customize-get) :prompt)
+      (should (equal (plist-get (consult-migemo--customize-get) :prompt)
                      (consult-migemo-prompt "Search: "))))))
 
 (ert-deftest consult-migemo-test-status-overlay ()
@@ -447,13 +447,13 @@ the indicator ahead of the prompt."
 
 (ert-deftest consult-migemo-test-opted-in-p ()
   "The command opts in by customizing `:keymap' with our keymap."
-  (cl-letf (((symbol-function 'consult--customize-get)
+  (cl-letf (((symbol-function 'consult-migemo--customize-get)
              (lambda () (list :keymap consult-migemo-keymap))))
     (should (consult-migemo--opted-in-p)))
-  (cl-letf (((symbol-function 'consult--customize-get)
+  (cl-letf (((symbol-function 'consult-migemo--customize-get)
              (lambda () (list :keymap (make-sparse-keymap)))))
     (should-not (consult-migemo--opted-in-p)))
-  (cl-letf (((symbol-function 'consult--customize-get) #'ignore))
+  (cl-letf (((symbol-function 'consult-migemo--customize-get) #'ignore))
     (should-not (consult-migemo--opted-in-p))))
 
 (ert-deftest consult-migemo-test-consult-minibuffer-p ()

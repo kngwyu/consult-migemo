@@ -4,7 +4,7 @@
 
 ;; Author: Yuji Kanagawa <yuji.kngw.80s.revive@gmail.com>
 ;; Version: 0.3.0
-;; Package-Requires: ((emacs "28.1") (consult "1.8") (migemo "1.9"))
+;; Package-Requires: ((emacs "29.1") (consult "1.8") (migemo "1.9"))
 ;; Keywords: matching, convenience, i18n
 
 ;; This file is free software; you can redistribute it and/or modify
@@ -363,11 +363,15 @@ Cmigemo's `--emacs' output uses the Emacs syntax class `\\s-' for
 whitespace (e.g. \"漢\\s-*字\").  That is valid Emacs regexp syntax but
 meaningless for PCRE and POSIX ERE, where it reads \"whitespace
 followed by optional hyphens\".  For those syntaxes normalize it to
-`\\s'.  For `emacs' (and `basic') the regexp is left untouched."
-  (let ((converted (consult--convert-regexp re type)))
-    (if (memq type '(pcre extended))
-        (replace-regexp-in-string "\\\\s-" "\\s" converted 'fixedcase 'literal)
-      converted)))
+`\\s' before handing it to Consult.  Normalizing before conversion
+works with both older Consult, which leaves `\\s-' alone, and newer
+Consult, which otherwise rewrites it to `[ \\n\\t\\r]'.  For `emacs'
+(and `basic') the regexp is left untouched."
+  (let ((normalized (if (memq type '(pcre extended))
+                        (replace-regexp-in-string
+                         "\\\\s-" "\\s" re 'fixedcase 'literal)
+                      re)))
+    (consult--convert-regexp normalized type)))
 
 (defun consult-migemo-regexp-compiler (input type ignore-case)
   "Compile INPUT to a list of regexps and a highlighter.
@@ -643,13 +647,26 @@ Return the overlay."
     (overlay-put overlay 'before-string (consult-migemo--indicator-string))
     (setq consult-migemo--status-overlay overlay)))
 
+(defun consult-migemo--customize-get ()
+  "Return Consult's customization plist for `this-command'.
+
+Older Consult provides `consult--customize-get'; newer Consult
+replaced it with `consult--customize-args'.  Return nil if neither
+is available."
+  (cond
+   ((fboundp 'consult--customize-get)
+    (ignore-errors (funcall 'consult--customize-get)))
+   ((fboundp 'consult--customize-args)
+    (ignore-errors (funcall 'consult--customize-args nil)))
+   (t nil)))
+
 (defun consult-migemo--opted-in-p ()
   "Return non-nil if the current command spliced our keymap.
 
 This is retained for compatibility with manual `consult-customize'
 setups.  Consult minibuffers are integrated automatically without it.
 Prompts built with `consult-migemo-prompt' do not need this either."
-  (eq (plist-get (ignore-errors (consult--customize-get)) :keymap)
+  (eq (plist-get (consult-migemo--customize-get) :keymap)
       consult-migemo-keymap))
 
 (defun consult-migemo--consult-minibuffer-p ()
